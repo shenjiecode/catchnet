@@ -66,6 +66,14 @@
 - Git、Issue、PR、对象存储和数据库归档都必须支持幂等重试，避免重复发布或错误推进。
 - 正式结论依赖测试环境、凭据、浏览器/模型能力和证据可用性；缺少必要条件时应明确 blocked。
 
+## 开发中的统一助手
+
+`changes/catchnet-unified-assistant/` 将准备从测试 Main 分离为项目负责人，新增全站配置助手。两者对外统一为罗网助手，共用 `agents.assistant`，但不共用历史、资料或权限；加上 Main/Runner/Reviewer 共四组模型配置，正常正式测试仍四个隔离 Session。独立全局设置保留，悬浮入口/侧栏与项目工作区通过受控字段及明确保存提案复用既有 owner；不引入云端账号/免费模型额度、另一套配置库或 Run 执行链。本轮真实模型/初始化/正式 Run 与部署状态以该目录 Plan 为准，不属于下述已发布版本事实。
+
+## 开发中的可选对象存储
+
+`changes/catchnet-optional-evidence-storage/` 将未完整配置 OSS 的新测试接入本机存证，使用当前测试目录内的 Harness 不可变快照、项目鉴权读取与已有保留期；完整 OSS 配置继续用于云端，故障不静默回退。历史引用与结论不迁移/重写。工程与真实验收状态见该目录 Plan，不属于下述已发布基线。
+
 ## 当前基线
 
 已发布版本为 v0.7.1，tag 固定在 main 发布提交 `857697b00c61af6bdab30738581630fb5cc6ab6b`。发布后复核得到 `local=passed/live=passed/release=passed`，其中 live 复核读取既有候选及 Run 事实，并非为新部署实例重跑模型；5 个场景设计模型效果 AC 仍为 not_run。准确适用范围见 `changes/luowang-v071-release-verification/plan.md`。项目并行属于下一阶段开发，不属于此发布基线。

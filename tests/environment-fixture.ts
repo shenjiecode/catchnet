@@ -43,6 +43,11 @@ export function environmentFixture() {
     repoDir: '/repo',
     reportDir: '/reports',
   });
+  deployment.updateHarness({
+    provider: 'synthetic',
+    agents: { assistant: { model: 'synthetic-assistant', thinking: 'max' } },
+  });
+  secrets.deployment().set('providerApiKey', 'synthetic-model-key');
   const resources = createConnectionResourceService({ database, secrets });
   const commit = 'a'.repeat(40);
   configuration.update(project.projectId, {

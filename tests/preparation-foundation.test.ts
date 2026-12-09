@@ -81,7 +81,7 @@ it('rejects inconsistent generated configuration on manual save without changing
   }
 });
 
-it('uses a 30-minute preparation budget, highest-thinking policy and persists the resolved level', async () => {
+it('uses a 30-minute preparation budget, shared assistant thinking preference and persists the resolved level', async () => {
   const f = environmentFixture();
   const timeout = vi.spyOn(AbortSignal, 'timeout');
   const service = createEnvironmentGenerationService({
@@ -93,7 +93,9 @@ it('uses a 30-minute preparation budget, highest-thinking policy and persists th
     }),
     sessions: {
       async create(input) {
-        assert.equal(input.thinkingPolicy, 'highest');
+        assert.equal(input.role, 'assistant-project');
+        assert.equal(input.config.thinking, 'max');
+        assert.equal(input.thinkingPolicy, undefined);
         input.onThinkingResolved?.('high');
         assert.match(input.systemPrompt, /不实现替代业务功能/);
         return {

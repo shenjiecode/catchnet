@@ -255,10 +255,10 @@ function runResultLabel(run: RunSummary): string {
 function phaseLabel(phase: RunSummary['phase']): string {
   return {
     preparing: '准备目标',
-    'main-a': 'Main · 规划',
-    runner: 'Runner',
-    reviewer: 'Reviewer',
-    'main-b': 'Main · 最终汇总',
+    'main-a': '制定测试计划',
+    runner: '执行测试',
+    reviewer: '复核测试结果',
+    'main-b': '整理测试报告',
     finalizing: '归档与索引',
     completed: '已完成',
     failed: '失败',

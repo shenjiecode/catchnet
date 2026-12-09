@@ -28,10 +28,10 @@ export function RunTelemetryPanel({
   const current = stages.at(-1);
   const label =
     active || usage.status === 'partial'
-      ? '已结束 Session 的部分用量'
+      ? '已结束会话的部分用量'
       : usage.status === 'unknown'
         ? '用量未知'
-        : '已记录 Session 用量';
+        : '已记录会话用量';
   return (
     <section className="content-block" aria-label="运行时间与模型用量">
       {!compact && <h2>运行时间与模型用量</h2>}
@@ -65,7 +65,7 @@ export function RunTelemetryPanel({
       )}
       <p>
         {label} · 已结束 {telemetry ? usage.settledSessions : '未知'} / 已记录{' '}
-        {telemetry ? usage.recordedSessions : '未知'} 个 Session
+        {telemetry ? usage.recordedSessions : '未知'} 个模型会话
       </p>
       <p>
         输入 {usage.tokens?.input ?? '未知'} · 输出 {usage.tokens?.output ?? '未知'} · 缓存读取{' '}

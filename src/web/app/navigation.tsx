@@ -8,11 +8,24 @@ export type NavigableRoute = Exclude<AppRoute, { name: 'not-found' }>;
 export type NavigationBlocker = () => ConfirmOptions | false | null;
 
 type NavigationContextValue = {
-  navigate: (target: NavigableRoute | string, options?: { replace?: boolean }) => void;
-  registerBlocker: (blocker: NavigationBlocker) => () => void;
+  navigate: (
+    target: NavigableRoute | string,
+    options?: { replace?: boolean; preserveScope?: string },
+  ) => void;
+  registerBlocker: (blocker: NavigationBlocker, scope?: string) => () => void;
 };
 
 const NavigationContext = createContext<NavigationContextValue | null>(null);
+const BlockerScope = createContext<string | undefined>(undefined);
+export function NavigationBlockerScope({
+  scope,
+  children,
+}: {
+  scope: string;
+  children: ReactNode;
+}) {
+  return <BlockerScope.Provider value={scope}>{children}</BlockerScope.Provider>;
+}
 
 export function NavigationProvider({
   navigate,
@@ -76,8 +89,9 @@ export function useNavigation(): NavigationContextValue {
 
 export function useNavigationBlocker(blocker: NavigationBlocker | null): void {
   const { registerBlocker } = useNavigation();
+  const scope = useContext(BlockerScope);
   useEffect(() => {
     if (!blocker) return;
-    return registerBlocker(blocker);
-  }, [blocker, registerBlocker]);
+    return registerBlocker(blocker, scope);
+  }, [blocker, registerBlocker, scope]);
 }

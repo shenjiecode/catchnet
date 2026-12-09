@@ -123,7 +123,7 @@ export function createProjectReadinessService(input: {
           : config.runtimeMode === 'repository-only'
             ? { id: 'environment', status: 'ok', message: '仅仓库测试不需要应用地址' }
             : managedRuntimeReady(config)
-              ? { id: 'environment', status: 'ok', message: '应用将在 Run 中启动并生成临时地址' }
+              ? { id: 'environment', status: 'ok', message: '测试时会启动应用并生成临时地址' }
               : { id: 'environment', status: 'not_configured', message: '请完成项目启动配置' },
     );
     checks.push(

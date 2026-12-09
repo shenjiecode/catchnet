@@ -724,6 +724,17 @@
 .provider-source-actions {
   justify-content: flex-start;
 }
+.provider-source-probe {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+.provider-source-probe p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--lw-muted);
+}
 
 .button-compact {
   min-height: 34px;
@@ -2462,6 +2473,212 @@
   }
 }
 
+.project-settings-page {
+  padding-bottom: 0;
+}
+.preparation-workspace {
+  max-width: 1020px;
+  width: 100%;
+  margin-inline: auto;
+  padding-top: 18px;
+  padding-bottom: 12px;
+}
+.preparation-chat-workspace {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: var(--preparation-height, calc(100dvh - 210px));
+  min-height: 400px;
+  min-width: 0;
+}
+.preparation-chat-heading {
+  display: flex;
+  gap: 20px;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 16px;
+  min-width: 0;
+}
+.preparation-chat-goal {
+  min-width: 0;
+  flex: 1;
+}
+.preparation-chat-goal h3 {
+  font-size: 17px;
+  line-height: 1.5;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  margin: 4px 0 0;
+}
+.preparation-chat-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.preparation-chat-stream {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  min-height: 0;
+  padding: 28px 12px 28px 0;
+}
+.preparation-start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.preparation-message {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 28px;
+  min-width: 0;
+}
+.preparation-message-body {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.preparation-message-body > p,
+.preparation-message .markdown-view > :first-child {
+  margin-top: 0;
+}
+.preparation-message .markdown-view > :last-child {
+  margin-bottom: 0;
+}
+.preparation-message-text {
+  white-space: pre-wrap;
+  margin: 0;
+}
+.preparation-message-user {
+  margin-left: auto;
+  width: fit-content;
+  max-width: 85%;
+}
+.preparation-message-user .preparation-message-author {
+  text-align: right;
+}
+.preparation-message-user .preparation-message-body {
+  padding: 12px 16px;
+}
+.preparation-history-card p {
+  margin: 6px 0;
+}
+.preparation-composer {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px 10px;
+}
+.preparation-composer textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  min-height: 52px;
+  max-height: 150px;
+  padding: 4px;
+  font: inherit;
+  line-height: 1.6;
+}
+.preparation-composer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.preparation-composer-toolbar > :last-child {
+  margin-left: auto;
+}
+.preparation-composer-hint {
+  margin: 0;
+  line-height: 1.5;
+}
+.preparation-composer-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.preparation-pending-attachments,
+.preparation-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.preparation-pending-attachments li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.preparation-pending-attachments img {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+}
+.preparation-attachments li {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  max-width: 240px;
+  overflow-wrap: anywhere;
+}
+.preparation-attachments a {
+  display: grid;
+  gap: 8px;
+}
+.preparation-attachments img {
+  max-width: 100%;
+  max-height: 160px;
+  object-fit: contain;
+}
+@media (max-width: 720px) {
+  .preparation-chat-heading {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .preparation-chat-goal {
+    flex-basis: 100%;
+  }
+  .preparation-chat-heading-actions {
+    justify-content: space-between;
+    width: 100%;
+  }
+  .preparation-composer-toolbar small {
+    display: none;
+  }
+  .preparation-message-user {
+    max-width: 95%;
+  }
+}
+.preparation-config-overview > section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+  justify-content: space-between;
+  padding-block: 20px;
+}
+.preparation-config-overview > section > div {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.preparation-config-overview p {
+  overflow-wrap: anywhere;
+}
+.preparation-conversation article {
+  padding-block: 16px;
+}
+.preparation-conversation p {
+  white-space: pre-wrap;
+}
+.readiness-details .page-heading {
+  padding-inline: 0;
+}
 .environment-summary {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
@@ -2472,9 +2689,6 @@
   overflow-wrap: anywhere;
 }
 .preparation-heading,
-.preparation-next,
-.preparation-plan,
-.preparation-validation,
 .preparation-feedback {
   display: grid;
   gap: 16px;
@@ -2488,29 +2702,28 @@
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
-.preparation-heading p {
-  margin-top: 10px;
-}
-.preparation-flow {
+.preparation-content {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 0;
+  gap: 24px;
+  margin-top: 28px;
+  min-width: 0;
+}
+.preparation-heading h3 {
   margin: 0;
-  list-style: none;
+  font-size: clamp(24px, 2.2vw, 30px);
 }
-.preparation-flow li {
-  padding: 12px 0;
-}
-.preparation-flow span {
-  display: block;
-  font-family: var(--lw-mono);
-  font-size: 13px;
-  margin-bottom: 6px;
-}
-.preparation-next p,
-.preparation-validation p {
+.preparation-heading p {
   margin: 0;
+}
+.preparation-workspace-tools {
+  font-size: 14px;
+}
+.preparation-summary {
+  white-space: pre-wrap;
+}
+.preparation-validation > summary,
+.preparation-plan > summary {
+  overflow-wrap: anywhere;
 }
 .preparation-facts {
   display: grid;
@@ -2526,10 +2739,6 @@
   margin: 0;
   line-height: 1.65;
   overflow-wrap: anywhere;
-}
-.preparation-facts small {
-  display: block;
-  margin-top: 5px;
 }
 .preparation-todos ul {
   list-style: none;
@@ -2552,13 +2761,25 @@
 .preparation-feedback {
   scroll-margin-top: 20px;
 }
+.preparation-workspace-tools,
+.preparation-composer-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.preparation-composer-actions p {
+  flex: 1 1 260px;
+  margin: 0;
+}
+.preparation-composer-actions .button {
+  flex-shrink: 0;
+}
 .preparation-technical pre {
   overflow-wrap: anywhere;
 }
 @media (max-width: 720px) {
-  .preparation-flow {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .preparation-facts > div {
     grid-template-columns: 1fr;
     gap: 6px;

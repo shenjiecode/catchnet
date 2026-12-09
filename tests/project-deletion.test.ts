@@ -68,6 +68,12 @@ it('deletes only local project data and scoped Secrets, allows reimport, and pre
       path: '.env.test',
       content: 'A=secret',
     });
+    secrets
+      .resource('preparation-attachments', a.projectId)
+      .set('content', 'synthetic-attachment-a');
+    secrets
+      .resource('preparation-attachments', b.projectId)
+      .set('content', 'synthetic-attachment-b');
     secrets.project(a.projectId).set('testPassword', 'synthetic-a');
     secrets.project(b.projectId).set('testPassword', 'synthetic-b');
     for (const project of [a, b]) {
@@ -97,6 +103,11 @@ it('deletes only local project data and scoped Secrets, allows reimport, and pre
     assert.deepEqual(projects.list(), [beforeB]);
     assert.equal(secrets.project(a.projectId).has('testPassword'), false);
     assert.equal(secrets.resource('project-file', file.id).has('content'), false);
+    assert.equal(secrets.resource('preparation-attachments', a.projectId).has('content'), false);
+    assert.equal(
+      secrets.resource('preparation-attachments', b.projectId).get('content'),
+      'synthetic-attachment-b',
+    );
     assert.equal(secrets.project(b.projectId).get('testPassword'), 'synthetic-b');
     assert.equal(resources.githubToken(token.id), 'synthetic-token');
     assert.equal(resources.bindings(b.projectId).githubCredentialId, token.id);

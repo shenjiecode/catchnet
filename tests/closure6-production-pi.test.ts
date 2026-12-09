@@ -794,6 +794,9 @@ function assertSessionSequence(
         'common',
         roleIds[session.sessionKind as string] as string,
         ...(session.sessionKind === 'main-planning' ? ['code-understanding'] : []),
+        'plain-conversation',
+        'document-writing',
+        'visual-explanation',
         ...(expectsInitialization ? ['scenario-initialization'] : []),
       ];
       assert.deepEqual(ids, expectedIds);

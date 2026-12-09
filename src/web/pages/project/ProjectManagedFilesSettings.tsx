@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useState, type FormEvent } from 'react';
 
 import { requestJson, toUserMessage } from '../../api';
 import { useAppDialog } from '../../components/AppDialogProvider';
@@ -15,6 +15,7 @@ export function ProjectManagedFilesSettings({
   title = '配置文件',
   defaultPurpose = 'config',
   embedded = false,
+  onEditorStateChange,
 }: {
   projectId: string;
   files: ProjectManagedFile[];
@@ -23,6 +24,7 @@ export function ProjectManagedFilesSettings({
   title?: string;
   defaultPurpose?: 'config' | 'data';
   embedded?: boolean;
+  onEditorStateChange?: (state: { dirty: boolean; busy: boolean }) => void;
 }) {
   const notify = useAppMessage();
   const { confirm } = useAppDialog();
@@ -37,6 +39,16 @@ export function ProjectManagedFilesSettings({
   const [reading, setReading] = useState(false);
   const [contentEditing, setContentEditing] = useState(false);
   const locked = disabled || busy || reading;
+  const dirty = Boolean(path || content || encodedContent !== null);
+  useLayoutEffect(() => {
+    onEditorStateChange?.({ dirty, busy: busy || reading });
+  }, [onEditorStateChange, dirty, busy, reading]);
+  useLayoutEffect(
+    () => () => {
+      onEditorStateChange?.({ dirty: false, busy: false });
+    },
+    [onEditorStateChange],
+  );
   useNavigationBlocker(
     busy || reading
       ? () => false

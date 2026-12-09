@@ -52,7 +52,14 @@ it('parses every frozen v0.7.0 console route', () => {
       `/projects/${projectId}/scenarios/AUTH-%E7%99%BB%E5%BD%95-001`,
       { name: 'project-scenario', projectId, scenarioId: 'AUTH-登录-001' },
     ],
-    [`/projects/${projectId}/readiness`, { name: 'project-readiness', projectId }],
+    [
+      `/projects/${projectId}/readiness`,
+      { name: 'project-settings', projectId, section: 'readiness' },
+    ],
+    [
+      `/projects/${projectId}/settings`,
+      { name: 'project-settings', projectId, section: 'workspace' },
+    ],
     [
       `/projects/${projectId}/settings/environment`,
       { name: 'project-settings', projectId, section: 'environment' },
@@ -95,7 +102,8 @@ it('generates canonical paths that round-trip through the parser', () => {
     },
     { name: 'project-scenarios', projectId },
     { name: 'project-scenario', projectId, scenarioId: 'AUTH-登录-001' },
-    { name: 'project-readiness', projectId },
+    { name: 'project-settings', projectId, section: 'readiness' },
+    { name: 'project-settings', projectId, section: 'workspace' },
     { name: 'project-settings', projectId, section: 'automation' },
   ];
 

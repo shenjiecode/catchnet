@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 
 import { Button } from './Button';
 
@@ -24,6 +24,7 @@ export function ConfirmDialog({
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
@@ -40,12 +41,13 @@ export function ConfirmDialog({
     <dialog
       ref={dialog}
       className="confirm-dialog"
+      aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
       }}
     >
-      <h2>{title}</h2>
+      <h2 id={titleId}>{title}</h2>
       <p>{message}</p>
       {error && <p role="alert">{error}</p>}
       <div className="dialog-actions">

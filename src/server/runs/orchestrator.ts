@@ -111,8 +111,7 @@ const TEST_ASSET_PREFIXES = [
   'docs/scenario-testing/reports/',
 ] as const;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
-const SENSITIVE_PATH =
-  /(^|\/)(?:\.env(?:\.|$)|.*(?:secret|credential|password|token|private[-_]?key|key\.txt).*)/i;
+import { SENSITIVE_SOURCE_PATH as SENSITIVE_PATH } from './source-reads.js';
 
 export interface RunOrchestratorOptions {
   environmentRecommendation?: {
@@ -1066,7 +1065,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     const cleanup = await evidenceStore.cleanupUploaded();
     if (cleanup.deleted.length > 0) {
       await this.appendExecutionNotes(workspace, [
-        `特殊场景审核不保留执行 evidence；已删除 ${cleanup.deleted.length} 个已上传 OSS 对象。`,
+        `特殊场景审核不保留执行 evidence；已删除 ${cleanup.deleted.length} 个已保存证据对象。`,
       ]);
     }
     for (const failure of cleanup.failures) {
@@ -1569,8 +1568,8 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     if (files.length > 0 || (evidenceStore?.commandEvidenceIds().length ?? 0) > 0) {
       if (!evidenceStore) {
         uploadFailed = true;
-        this.addBlockingReason(context, 'Run 产生了证据文件，但 OSS Adapter 不可用');
-        notes.push('Run 产生了证据文件，但 OSS Adapter 不可用，已保留本地 evidence。');
+        this.addBlockingReason(context, 'Run 产生了证据文件，但证据存储不可用');
+        notes.push('Run 产生了证据文件，但证据存储不可用，已保留本地 evidence。');
       } else {
         try {
           const result = await evidenceStore.uploadAll();
@@ -1582,7 +1581,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
           notes.push(
             ...result.receipts.map(
               (receipt) =>
-                `evidence 上传收据：${receipt.filename} · attempt ${receipt.attempt}/${receipt.maxAttempts} · ${receipt.status}${receipt.failureKind ? ` · ${receipt.failureKind}` : ''}${receipt.retryScheduled ? ' · 将重试' : ''}`,
+                `evidence 存证收据：${receipt.filename} · attempt ${receipt.attempt}/${receipt.maxAttempts} · ${receipt.status}${receipt.failureKind ? ` · ${receipt.failureKind}` : ''}${receipt.retryScheduled ? ' · 将重试' : ''}`,
             ),
           );
           if (result.failures.length > 0) {
@@ -1592,7 +1591,11 @@ class DefaultRunOrchestrator implements RunOrchestrator {
               notes.push(`证据上传失败：${failure.filename}（${failure.message}）`);
             }
           } else {
-            notes.push(`已上传 ${references.length} 个 evidence 文件。`);
+            notes.push(
+              this.options.oss?.storageKind === 'local'
+                ? `已在本机固化 ${references.length} 个 evidence 文件；按本机保留期管理。`
+                : `已上传 ${references.length} 个 evidence 文件。`,
+            );
             notes.push(
               ...references.map((reference) => `evidence ${reference.filename}: ${reference.url}`),
             );
@@ -2612,7 +2615,7 @@ ${summary}
 ## Harness 收尾
 
 - 测试数据：${closure.testDataMessage}
-- 执行 evidence：已删除 ${closure.evidenceDeleted} 个已上传 OSS 对象；删除失败 ${closure.evidenceDeleteFailures} 个。
+- 执行 evidence：已删除 ${closure.evidenceDeleted} 个已保存证据对象；删除失败 ${closure.evidenceDeleteFailures} 个。
 - 特殊归档仅保留 scenario-changes.patch 和 report.md。
 
 ## 阻塞原因

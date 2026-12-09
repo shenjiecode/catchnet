@@ -140,15 +140,9 @@ function ProjectContext({
         <ProjectLink route={route} name="project-test" projectId={projectId} label="测试" />
         <ProjectLink route={route} name="project-runs" projectId={projectId} label="测试记录" />
         <ProjectLink route={route} name="project-scenarios" projectId={projectId} label="场景" />
-        <ProjectLink
-          route={route}
-          name="project-readiness"
-          projectId={projectId}
-          label="运行准备"
-        />
         <AppLink
           className="project-link"
-          to={{ name: 'project-settings', projectId, section: 'general' }}
+          to={{ name: 'project-settings', projectId, section: 'workspace' }}
           current={route.name === 'project-settings'}
         >
           项目设置

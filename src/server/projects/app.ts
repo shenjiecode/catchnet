@@ -1,4 +1,7 @@
 import { existsSync } from 'node:fs';
+import { assistantAvailability, createGlobalAssistantService } from './global-assistant.js';
+import { createAssistantProposalService } from './assistant-proposals.js';
+import { registerAssistantRoutes } from './assistant-routes.js';
 
 import fastifyCookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
@@ -36,6 +39,7 @@ import {
   providerSecretMetadata,
   setProviderApiKey,
 } from '../security/provider-secrets.js';
+import { createProjectLocalEvidenceAdapter } from '../storage/local-evidence.js';
 import { createOssAdapter, OssError, type OssAdapter, type OssObject } from '../storage/oss.js';
 import { createPlaywrightMcpAdapter } from '../browser/playwright-mcp.js';
 import { createProviderAdapter, ProviderError } from '../runs/provider.js';
@@ -78,6 +82,7 @@ import { createConnectionResourceService } from './connection-resources.js';
 import { createProjectStore } from './store.js';
 import {
   createSharedDependencyMonitor,
+  SHARED_DEPENDENCY_CHECK_IDS,
   type SharedDependencyCheckId,
   type SharedDependencyMonitor,
 } from './shared-dependency-monitor.js';
@@ -94,7 +99,7 @@ export interface ProjectAppOptions {
   background?: ProjectBackgroundScheduler;
   backgroundTasks?: boolean;
   verifyRepository?: ProjectAdminRouteOptions['verifyRepository'];
-  readEvidence?: (projectId: string, key: string) => Promise<OssObject>;
+  readEvidence?: (projectId: string, key: string, storage?: 'local' | 'oss') => Promise<OssObject>;
   connectivity?: ConnectivityRegistry;
   sharedDependencyMonitor?: SharedDependencyMonitor;
   inspectResources?: () => Promise<ProjectResourceInventory>;
@@ -160,7 +165,56 @@ export async function createProjectApp(options: ProjectAppOptions) {
     secrets: scoped,
     resources: connectionResources,
     repoRoot: options.config.repoDir,
+    logger: options.logger,
     validationFailure: (projectId): unknown => environmentValidation.failure(projectId),
+    preparationContext: (projectId) => {
+      const project = projects.get(projectId)!;
+      const check = environmentValidation.current(projectId);
+      return {
+        project: {
+          name: project.displayName,
+          repository: `${project.repositoryOwner}/${project.repositoryName}`,
+          status: project.status,
+          configRevision: project.configRevision,
+        },
+        readiness: readiness.latest(projectId),
+        evidenceStorage: {
+          backend: createOssAdapter(
+            deployment,
+            createProjectRuntimeSecretStore(projectId, scoped),
+          ).isConfigured()
+            ? 'oss'
+            : 'local',
+          ossOptional: true,
+          localRetentionDays: deployment.getHarness().local.retentionDays,
+        },
+        // Read existing deployment facts only. Legacy connectivity.list() also reads
+        // single-repository settings, which the multi-project deployment rejects.
+        sharedChecks: SHARED_DEPENDENCY_CHECK_IDS.map((id) => {
+          const stored = database
+            .prepare('SELECT status, checked_at FROM connectivity_check_results WHERE check_id = ?')
+            .get(id) as { status: string; checked_at: string } | undefined;
+          return {
+            id,
+            status: stored?.status ?? 'not_checked',
+            checkedAt: stored?.checked_at ?? null,
+          };
+        }),
+        validation: check
+          ? {
+              status: check.status,
+              stale: check.stale,
+              targetCommit: check.targetCommit,
+              cleanupConfirmed: check.cleanupConfirmed,
+              steps: check.steps.map((step) => ({ stage: step.stage, status: step.status })),
+            }
+          : null,
+        cleanup: {
+          endpointConfigured: Boolean(configuration.get(projectId).testDataCleanupUrl),
+          tokenConfigured: scoped.project(projectId).has('testDataCleanupToken'),
+        },
+      };
+    },
     executionContext: (projectId) => {
       const serverId = connectionResources.bindings(projectId).executionServerId;
       const server = connectionResources
@@ -176,6 +230,22 @@ export async function createProjectApp(options: ProjectAppOptions) {
           }
         : { kind: 'local', name: '罗网本机' };
     },
+  });
+  const assistantProposals = createAssistantProposalService({
+    database,
+    deployment,
+    configuration,
+    resources: connectionResources,
+    onDeploymentChanged: (checks) => {
+      connectivity.invalidate?.(checks);
+    },
+  });
+  const globalAssistant = createGlobalAssistantService({
+    database,
+    deployment,
+    secrets: scoped,
+    proposals: assistantProposals,
+    cwd: options.config.dataDir,
   });
   const environmentValidation = createEnvironmentValidationService({
     database,
@@ -230,6 +300,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
       repoRoot: options.config.repoDir,
       reportRoot: options.config.reportDir,
       storageRoot: options.config.dataDir,
+      evidenceOrigin: options.config.allowedOrigin,
       logger: options.logger,
     });
   const background =
@@ -275,9 +346,11 @@ export async function createProjectApp(options: ProjectAppOptions) {
         : error instanceof SecretStoreError
           ? 503
           : error instanceof ProviderError
-            ? error.code === 'AUTHENTICATION_FAILED'
-              ? 502
-              : 400
+            ? error.code === 'MODEL_PROBE_TIMEOUT'
+              ? 504
+              : error.code === 'AUTHENTICATION_FAILED' || error.code === 'MODEL_PROBE_FAILED'
+                ? 502
+                : 400
             : error instanceof OssError
               ? error.code === 'OSS_OBJECT_NOT_FOUND'
                 ? 404
@@ -453,6 +526,29 @@ export async function createProjectApp(options: ProjectAppOptions) {
       deployment.getHarness().provider;
     return { provider: selected, models: await provider.listModels(selected) };
   });
+  app.get<{ Params: { sourceId: string } }>(
+    '/api/provider/sources/:sourceId/catalog',
+    async (request, reply) => {
+      requireAuth(request, auth);
+      const sourceId = providerSourceId(request.params.sourceId);
+      if (!provider.listSourceModels)
+        throw new AppError('PROVIDER_CATALOG_UNAVAILABLE', '模型候选目录不可用', 503);
+      const revision = assistantProposals.revision({ kind: 'global' });
+      const models = await provider.listSourceModels(sourceId);
+      if (revision !== assistantProposals.revision({ kind: 'global' }))
+        throw new AppError('PROVIDER_SOURCE_STALE', '服务设置已变化，请重新读取候选模型', 409);
+      const source = deployment.getHarness().modelProviders.find((item) => item.id === sourceId)!;
+      reply.header('cache-control', 'no-store');
+      return {
+        sourceId,
+        provider: source.provider,
+        baseUrl: source.baseUrl,
+        models,
+        provenance: 'sdk-catalog',
+        modelInvoked: false,
+      };
+    },
+  );
   app.post<{ Params: { sourceId: string } }>(
     '/api/provider/sources/:sourceId/verify',
     async (request) => {
@@ -460,7 +556,19 @@ export async function createProjectApp(options: ProjectAppOptions) {
       const sourceId = providerSourceId(request.params.sourceId);
       if (!provider.verifySource)
         throw new AppError('PROVIDER_VERIFY_UNAVAILABLE', '模型来源验证不可用', 503);
-      const models = await provider.verifySource(sourceId);
+      const body = request.body === undefined ? {} : readBody(request);
+      if (
+        Object.keys(body).length !== 1 ||
+        typeof body.modelId !== 'string' ||
+        !body.modelId.trim() ||
+        body.modelId.length > 256
+      )
+        throw new AppError('PROBE_MODEL_REQUIRED', '请先选择要验证的模型', 400);
+      const modelId = body.modelId.trim();
+      const revision = assistantProposals.revision({ kind: 'global' });
+      const models = await provider.verifySource(sourceId, modelId);
+      if (revision !== assistantProposals.revision({ kind: 'global' }))
+        throw new AppError('PROVIDER_SOURCE_STALE', '服务设置已变化，本次验证不能用于新配置', 409);
       const current = deployment.getHarness();
       const verifiedAt = new Date().toISOString();
       const configuration = deployment.updateHarness({
@@ -469,9 +577,9 @@ export async function createProjectApp(options: ProjectAppOptions) {
         ),
       });
       connectivity.invalidate?.(['provider-model']);
-      sharedDependencies.trigger(['provider-model']);
+      // Model validation is explicit; saving/rotating a source must not issue a paid probe.
       invalidateAllProjectReadiness(database, ['deployment']);
-      return { sourceId, verifiedAt, models, configuration };
+      return { sourceId, modelId, verifiedAt, models, configuration };
     },
   );
   app.put<{ Params: { sourceId: string } }>(
@@ -494,7 +602,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
         ),
       });
       connectivity.invalidate?.(['provider-model']);
-      sharedDependencies.trigger(['provider-model']);
+      // Model validation is explicit; saving/rotating a source must not issue a paid probe.
       invalidateAllProjectReadiness(database, ['deployment']);
       return {
         sourceId,
@@ -516,7 +624,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
         ),
       });
       connectivity.invalidate?.(['provider-model']);
-      sharedDependencies.trigger(['provider-model']);
+      // Model validation is explicit; saving/rotating a source must not issue a paid probe.
       invalidateAllProjectReadiness(database, ['deployment']);
       return {
         sourceId,
@@ -536,7 +644,8 @@ export async function createProjectApp(options: ProjectAppOptions) {
     }
     const affectedChecks = deploymentChecksForPatch(patch);
     connectivity.invalidate?.(affectedChecks);
-    sharedDependencies.trigger(affectedChecks);
+    const automaticChecks = affectedChecks.filter((id) => id !== 'provider-model');
+    if (automaticChecks.length) sharedDependencies.trigger(automaticChecks);
     invalidateAllProjectReadiness(database, ['deployment']);
     return { configuration };
   });
@@ -550,7 +659,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
     guarded.deployment().set(key, body.value);
     const checkId = key === 'providerApiKey' ? 'provider-model' : 'oss';
     connectivity.invalidate?.([checkId]);
-    sharedDependencies.trigger([checkId]);
+    if (checkId !== 'provider-model') sharedDependencies.trigger([checkId]);
     invalidateAllProjectReadiness(database, ['deployment']);
     return { key, metadata: guarded.deployment().metadata()[key] };
   });
@@ -560,7 +669,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
     guarded.deployment().delete(key);
     const checkId = key === 'providerApiKey' ? 'provider-model' : 'oss';
     connectivity.invalidate?.([checkId]);
-    sharedDependencies.trigger([checkId]);
+    if (checkId !== 'provider-model') sharedDependencies.trigger([checkId]);
     invalidateAllProjectReadiness(database, ['deployment']);
     return { key, metadata: guarded.deployment().metadata()[key] };
   });
@@ -591,6 +700,16 @@ export async function createProjectApp(options: ProjectAppOptions) {
   });
   await registerProjectConsoleRoutes(app, { auth, console: consoleService });
 
+  await registerAssistantRoutes(app, {
+    auth,
+    global: globalAssistant,
+    generation: environmentGeneration,
+    proposals: assistantProposals,
+    availability: () => assistantAvailability(deployment, scoped),
+    requireProject: (id) => {
+      if (!projects.get(id)) throw new AppError('PROJECT_NOT_FOUND', '项目不存在', 404);
+    },
+  });
   await registerProjectAdminRoutes(app, {
     database,
     auth,
@@ -601,6 +720,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
     readiness,
     images,
     environmentGeneration,
+    assistantConfigured: () => assistantAvailability(deployment, scoped).configured,
     environmentValidation,
     connectionResources,
     allowedOrigin: options.config.allowedOrigin,
@@ -661,7 +781,14 @@ export async function createProjectApp(options: ProjectAppOptions) {
     logger: options.logger,
     readEvidence:
       options.readEvidence ??
-      ((projectId, key) => {
+      ((projectId, key, storage) => {
+        if (storage === 'local')
+          return createProjectLocalEvidenceAdapter(
+            database,
+            projectId,
+            options.config.reportDir,
+            options.config.allowedOrigin,
+          ).getObject(key);
         let adapter = evidenceAdapters.get(projectId);
         if (!adapter) {
           adapter = createOssAdapter(
@@ -688,6 +815,7 @@ export async function createProjectApp(options: ProjectAppOptions) {
     return reply.status(404).send(toErrorResponse('NOT_FOUND', 'Resource not found', request.id));
   });
   app.addHook('onClose', async () => {
+    await globalAssistant.close();
     await environmentGeneration.close();
     await environmentValidation.close();
     await sharedDependencies.stop();

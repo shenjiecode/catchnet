@@ -182,6 +182,7 @@ describe('live project readiness adapters', () => {
         checkProvider: async () => deploymentHealthy,
         checkBrowser: async () => true,
         checkOss: async () => true,
+        checkLocalEvidence: async () => true,
         checkExecution: async () => true,
         inspectImage: async (key) =>
           inspectValid && key.projectId === a.projectId && key.targetCommit === commitA,

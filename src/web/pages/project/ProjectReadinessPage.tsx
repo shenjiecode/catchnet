@@ -7,7 +7,6 @@ import { useResource } from '../../app/resource';
 import { AsyncRegion } from '../../components/AsyncRegion';
 import { AppMessageFeedback } from '../../components/AppMessageProvider';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
-import { PageHeading } from '../../components/PageHeading';
 import { StatusLabel } from '../../components/StatusLabel';
 import type { ProjectDetailResponse } from '../../project-types';
 
@@ -17,7 +16,15 @@ type IndexState = {
   errors: Array<{ path: string; message: string }>;
 };
 
-export function ProjectReadinessPage({ projectId }: { projectId: string }) {
+export function ProjectReadinessPage({
+  projectId,
+  embedded = false,
+  onProjectChanged,
+}: {
+  projectId: string;
+  embedded?: boolean;
+  onProjectChanged?: () => Promise<void>;
+}) {
   const loadDetail = useCallback(
     (signal: AbortSignal) =>
       Promise.all([
@@ -66,58 +73,57 @@ export function ProjectReadinessPage({ projectId }: { projectId: string }) {
 
   const project = detail.value?.detail.project;
   return (
-    <section className="page-content readiness-page">
-      <PageHeading
-        title="运行准备"
-        scope="当前项目"
-        actions={
-          <div className="page-actions">
+    <section className={embedded ? 'readiness-details' : 'page-content readiness-page'}>
+      <header className="settings-group-heading">
+        <h3>依赖状态</h3>
+        <div className="page-actions">
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={Boolean(busy)}
+            onClick={() =>
+              void action(
+                '运行准备检查',
+                () => requestJson(`/api/projects/${projectId}/readiness/check`, { method: 'POST' }),
+                readiness.reload,
+              )
+            }
+          >
+            {busy === '运行准备检查' ? '检查中…' : '重新检查'}
+          </button>
+          {project?.status === 'paused' && (
             <button
-              className="button button-secondary"
+              className="button"
               type="button"
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || readiness.value?.status !== 'ready'}
               onClick={() =>
                 void action(
-                  '运行准备检查',
-                  () =>
-                    requestJson(`/api/projects/${projectId}/readiness/check`, { method: 'POST' }),
-                  readiness.reload,
+                  '启用项目',
+                  () => requestJson(`/api/projects/${projectId}/resume`, { method: 'POST' }),
+                  () => {
+                    detail.reload();
+                    readiness.reload();
+                    void onProjectChanged?.();
+                  },
                 )
               }
             >
-              {busy === '运行准备检查' ? '检查中…' : '重新检查'}
+              {busy === '启用项目' ? '启用中…' : '启用项目'}
             </button>
-            {project?.status === 'paused' && (
-              <button
-                className="button"
-                type="button"
-                disabled={Boolean(busy) || readiness.value?.status !== 'ready'}
-                onClick={() =>
-                  void action(
-                    '启用项目',
-                    () => requestJson(`/api/projects/${projectId}/resume`, { method: 'POST' }),
-                    () => {
-                      detail.reload();
-                      readiness.reload();
-                    },
-                  )
-                }
-              >
-                {busy === '启用项目' ? '启用中…' : '启用项目'}
-              </button>
-            )}
-          </div>
-        }
-      />
-      <div className="page-body readiness-layout">
+          )}
+        </div>
+      </header>
+      <div className={embedded ? 'readiness-layout' : 'page-body readiness-layout'}>
         <p>
           这里检查仓库、执行工具与共享依赖，不等于应用、数据和账号已经实际验证。
-          <AppLink
-            className="text-link"
-            to={{ name: 'project-settings', projectId, section: 'execution' }}
-          >
-            进入项目测试准备
-          </AppLink>
+          {!embedded && (
+            <AppLink
+              className="text-link"
+              to={{ name: 'project-settings', projectId, section: 'workspace' }}
+            >
+              进入项目准备工作区
+            </AppLink>
+          )}
         </p>
         <AppMessageFeedback success={message} error={error} />
         <AsyncRegion

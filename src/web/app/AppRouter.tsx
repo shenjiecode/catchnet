@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import type { AuthStatusResponse } from '../../shared/types';
 import { requestJson, toUserMessage } from '../api';
 import { AppShell } from '../components/AppShell';
+import { AssistantWorkspace } from '../components/AssistantWorkspace';
 import { useAppDialog } from '../components/AppDialogProvider';
 import { useAppMessage } from '../components/AppMessageProvider';
 import { LoginPanel } from '../components/LoginPanel';
@@ -15,12 +16,10 @@ import { ProjectsPage } from '../pages/ProjectsPage';
 import { SystemStatusPage } from '../pages/SystemStatusPage';
 import { WorkspacePage } from '../pages/WorkspacePage';
 import { ProjectOverviewPage } from '../pages/project/ProjectOverviewPage';
-import { ProjectReadinessPage } from '../pages/project/ProjectReadinessPage';
 import { ProjectRunPage } from '../pages/project/ProjectRunPage';
 import { ProjectRunsPage } from '../pages/project/ProjectRunsPage';
 import { ProjectScenarioPage } from '../pages/project/ProjectScenarioPage';
 import { ProjectScenariosPage } from '../pages/project/ProjectScenariosPage';
-import { ProjectSettingsPage } from '../pages/project/ProjectSettingsPage';
 import { ProjectTestPage } from '../pages/project/ProjectTestPage';
 import type { ProjectReference } from '../project-types';
 import { NavigationProvider, type NavigableRoute, type NavigationBlocker } from './navigation';
@@ -46,23 +45,32 @@ export default function AppRouter() {
   }, [error, notify]);
   const returnRoute = useRef<AppRoute | null>(null);
   const routeRef = useRef(route);
-  const blockerRef = useRef<NavigationBlocker | null>(null);
+  const blockerRef = useRef(new Map<NavigationBlocker, string | undefined>());
   routeRef.current = route;
 
-  const mayNavigate = useCallback(async () => {
-    const blocked = blockerRef.current?.() ?? null;
-    if (blocked === false) return false;
-    return blocked ? confirm(blocked) : true;
-  }, [confirm]);
-  const registerBlocker = useCallback((blocker: NavigationBlocker) => {
-    blockerRef.current = blocker;
+  const mayNavigate = useCallback(
+    async (preserveScope?: string) => {
+      const results = [...blockerRef.current.entries()]
+        .filter(([, scope]) => !preserveScope || scope !== preserveScope)
+        .map(([blocker]) => blocker());
+      if (results.some((result) => result === false)) return false;
+      const blocked = results.find((result) => result !== null);
+      return blocked ? confirm(blocked) : true;
+    },
+    [confirm],
+  );
+  const registerBlocker = useCallback((blocker: NavigationBlocker, scope?: string) => {
+    blockerRef.current.set(blocker, scope);
     return () => {
-      if (blockerRef.current === blocker) blockerRef.current = null;
+      blockerRef.current.delete(blocker);
     };
   }, []);
   const navigate = useCallback(
-    (target: NavigableRoute | string, options: { replace?: boolean } = {}) => {
-      void mayNavigate().then((allowed) => {
+    (
+      target: NavigableRoute | string,
+      options: { replace?: boolean; preserveScope?: string } = {},
+    ) => {
+      void mayNavigate(options.preserveScope).then((allowed) => {
         if (!allowed) return;
         const requested = typeof target === 'string' ? target : appPath(target);
         const pathname = legacySettingsRedirect(requested) ?? requested;
@@ -176,7 +184,7 @@ export default function AppRouter() {
 
   async function logout() {
     if (!(await mayNavigate())) return;
-    blockerRef.current = null;
+    blockerRef.current.clear();
     try {
       await requestJson('/api/auth/logout', { method: 'POST' });
       notify.success('已退出登录');
@@ -215,16 +223,23 @@ export default function AppRouter() {
   return (
     <NavigationProvider navigate={navigate} registerBlocker={registerBlocker}>
       <AppShell route={route} project={project} onLogout={() => void logout()}>
-        <RoutePage
+        <AssistantWorkspace
           route={route}
-          reloadProjects={() => loadProjects()}
-          onPasswordChanged={() => {
-            setAuth({ configured: true, authenticated: false });
-            setProjects([]);
-            setError('');
-            notify.success('密码已更新，请重新登录');
-          }}
-        />
+          project={project}
+          reloadProjects={loadProjects}
+          mayLeave={mayNavigate}
+        >
+          <RoutePage
+            route={route}
+            reloadProjects={() => loadProjects()}
+            onPasswordChanged={() => {
+              setAuth({ configured: true, authenticated: false });
+              setProjects([]);
+              setError('');
+              notify.success('密码已更新，请重新登录');
+            }}
+          />
+        </AssistantWorkspace>
       </AppShell>
     </NavigationProvider>
   );
@@ -262,9 +277,7 @@ function RoutePage({
   if (route.name === 'project-overview') {
     return <ProjectOverviewPage projectId={route.projectId} />;
   }
-  if (route.name === 'project-readiness') {
-    return <ProjectReadinessPage projectId={route.projectId} />;
-  }
+  if (route.name === 'project-readiness') return null; // Single portalled workspace owned by AssistantWorkspace.
   if (route.name === 'project-test') {
     return <ProjectTestPage projectId={route.projectId} />;
   }
@@ -280,15 +293,7 @@ function RoutePage({
   if (route.name === 'project-scenario') {
     return <ProjectScenarioPage projectId={route.projectId} scenarioId={route.scenarioId} />;
   }
-  if (route.name === 'project-settings') {
-    return (
-      <ProjectSettingsPage
-        projectId={route.projectId}
-        section={route.section}
-        onProjectChanged={reloadProjects}
-      />
-    );
-  }
+  if (route.name === 'project-settings') return null;
   const page = pageCopy(route);
   return (
     <section className="page-content">

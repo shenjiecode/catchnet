@@ -61,6 +61,9 @@ export function deleteProject(database: Database.Database, projectId: string): v
          )`,
       )
       .run(projectId);
+    database
+      .prepare('DELETE FROM secret_entries WHERE key = ?')
+      .run(`resource:preparation-attachments:${projectId}:content`);
     const prefix = `project:${projectId}:`;
     database
       .prepare('DELETE FROM secret_entries WHERE substr(key, 1, length(?)) = ?')

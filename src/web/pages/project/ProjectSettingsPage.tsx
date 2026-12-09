@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 
 import { requestJson, toUserMessage } from '../../api';
+import { AssistantGate } from '../../components/AssistantGate';
 import { AppLink, useNavigationBlocker } from '../../app/navigation';
 import { useResource } from '../../app/resource';
 import { AsyncRegion } from '../../components/AsyncRegion';
 import { AppMessageFeedback } from '../../components/AppMessageProvider';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
-import { Button, Field, HelpLabel, NumberInput, SelectBox } from '../../components/ui';
+import {
+  Button,
+  Dialog,
+  Field,
+  HelpLabel,
+  NumberInput,
+  SelectBox,
+  useAppDialog,
+} from '../../components/ui';
 import { PageHeading } from '../../components/PageHeading';
 import { StatusLabel } from '../../components/StatusLabel';
 import type {
@@ -27,6 +36,8 @@ const languageOptions = [
 import type { ProjectSettingSection } from '../../app/route';
 import { ProjectManagedFilesSettings } from './ProjectManagedFilesSettings';
 import { ProjectEnvironmentEditor } from './ProjectEnvironmentEditor';
+import { ProjectReadinessPage } from './ProjectReadinessPage';
+import type { PreparationAction } from '../../../shared/preparation-dialogue';
 import { ProjectTriggerSettings } from './ProjectTriggerSettings';
 
 type PendingItem = { queueId: number; status: string; runId: string | null; request: string };
@@ -60,7 +71,20 @@ export function ProjectSettingsPage({
   section: ProjectSettingSection;
   onProjectChanged: () => Promise<void>;
 }) {
-  const section = requestedSection === 'environment' ? 'execution' : requestedSection;
+  const normalizeSection = (value: ProjectSettingSection) =>
+    value === 'environment' ? 'execution' : value;
+  const [panel, setPanel] = useState<ProjectSettingSection | 'overview' | null>(
+    requestedSection === 'workspace' ? null : normalizeSection(requestedSection),
+  );
+  const [inlineAction, setInlineAction] = useState<ProjectSettingSection | null>(null);
+  const [inlineExpanded, setInlineExpanded] = useState(true);
+  const [inlineNotice, setInlineNotice] = useState('');
+  const [fileEditorState, setFileEditorState] = useState({ dirty: false, busy: false });
+  const section = inlineAction ?? (panel === 'overview' || panel === null ? 'general' : panel);
+  const dialog = useAppDialog();
+  useEffect(() => {
+    setPanel(requestedSection === 'workspace' ? null : normalizeSection(requestedSection));
+  }, [requestedSection, projectId]);
   const load = useCallback(
     async (signal: AbortSignal): Promise<SettingsData> => {
       const [detail, queue, current, resources] = await Promise.all([
@@ -94,22 +118,39 @@ export function ProjectSettingsPage({
   const [displayName, setDisplayName] = useState<string | null>(null);
   const [secrets, setSecrets] = useState<Partial<Record<ProjectSecret, string>>>({});
   const [busy, setBusy] = useState('');
+  const [preparing, setPreparing] = useState(false);
+  useEffect(() => {
+    if (preparing) {
+      setPanel(null);
+      setInlineAction(null);
+      setInlineNotice('');
+    }
+  }, [preparing]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [deleteSecret, setDeleteSecret] = useState<ProjectSecret | null>(null);
   const data = resource.value;
+  const reload = resource.reload;
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const scope = (event as CustomEvent).detail;
+      if (!scope || scope.kind === 'global' || scope.projectId === projectId) reload();
+    };
+    window.addEventListener('catchnet:configuration-changed', changed);
+    return () => window.removeEventListener('catchnet:configuration-changed', changed);
+  }, [projectId, reload]);
   const configuration = draft ?? data?.detail.configuration ?? null;
   const currentName = displayName ?? data?.detail.project.displayName ?? '';
-  const dirty = Boolean(
-    data &&
-    (displayName !== null ||
-      (draft !== null &&
-        JSON.stringify(sectionValue(section, draft)) !==
-          JSON.stringify(sectionValue(section, data.detail.configuration))) ||
-      Object.values(secrets).some(Boolean)),
-  );
+  const dirty =
+    fileEditorState.dirty ||
+    Boolean(
+      data &&
+      (displayName !== null ||
+        (draft !== null && JSON.stringify(draft) !== JSON.stringify(data.detail.configuration)) ||
+        Object.values(secrets).some(Boolean)),
+    );
   const navigationState = useRef({ busy: false, dirty: false });
-  navigationState.current = { busy: Boolean(busy), dirty };
+  navigationState.current = { busy: Boolean(busy) || fileEditorState.busy, dirty };
   const blocker = useCallback(() => {
     if (navigationState.current.busy) return false;
     if (!navigationState.current.dirty) return null;
@@ -121,17 +162,26 @@ export function ProjectSettingsPage({
       danger: true,
     };
   }, []);
-  useNavigationBlocker(dirty || Boolean(busy) ? blocker : null);
+  useNavigationBlocker(dirty || Boolean(busy) || fileEditorState.busy ? blocker : null);
 
   useEffect(() => {
     setDraft(null);
+    setInlineAction(null);
+    setInlineNotice('');
+    setFileEditorState({ dirty: false, busy: false });
     setDisplayName(null);
     setSecrets({});
     setMessage('');
     setError('');
-  }, [projectId, section]);
+  }, [projectId]);
 
-  async function action(label: string, operation: () => Promise<unknown>, clear: () => void) {
+  async function action(
+    label: string,
+    operation: () => Promise<unknown>,
+    clear: () => void,
+    receipt = label,
+    collapse = true,
+  ) {
     navigationState.current.busy = true;
     setBusy(label);
     setMessage('');
@@ -143,6 +193,10 @@ export function ProjectSettingsPage({
       navigationState.current = { busy: false, dirty: false };
       setBusy('');
       setMessage(label);
+      if (inlineAction) {
+        setInlineNotice(receipt);
+        if (collapse && !fileEditorState.dirty && !fileEditorState.busy) setInlineExpanded(false);
+      }
       return true;
     } catch (cause) {
       navigationState.current.busy = false;
@@ -154,134 +208,385 @@ export function ProjectSettingsPage({
   }
 
   const locked = Boolean(data?.pending.length);
+  async function openPanel(next: ProjectSettingSection | 'overview', inline = false) {
+    if (busy || fileEditorState.busy) return;
+    if (dirty && (inlineAction !== null || panel !== next)) {
+      if (
+        !(await dialog.confirm({
+          title: '切换配置内容？',
+          message: '当前设置有未保存修改，切换将放弃这些修改。',
+          confirmLabel: '放弃并切换',
+          danger: true,
+        }))
+      )
+        return;
+      setDraft(null);
+      setDisplayName(null);
+      setSecrets({});
+    }
+    if (inline) {
+      setPanel(null);
+      setInlineAction(next as ProjectSettingSection);
+      setInlineExpanded(true);
+      setInlineNotice('');
+    } else {
+      setInlineAction(null);
+      setPanel(next);
+    }
+  }
+  async function closeInline() {
+    if (busy || fileEditorState.busy) return;
+    if (
+      dirty &&
+      !(await dialog.confirm({
+        title: '收起配置？',
+        message: '还有未保存修改，收起会放弃这些修改。',
+        confirmLabel: '放弃并收起',
+        cancelLabel: '继续编辑',
+        danger: true,
+      }))
+    )
+      return;
+    setDraft(null);
+    setDisplayName(null);
+    setSecrets({});
+    setInlineExpanded(false);
+  }
+  async function closePanel() {
+    if (fileEditorState.busy) return;
+    if (
+      fileEditorState.dirty &&
+      !(await dialog.confirm({
+        title: '关闭配置？',
+        message: '文件修改尚未保存，关闭将丢弃这些文件修改。',
+        confirmLabel: '放弃文件修改并关闭',
+        cancelLabel: '继续编辑',
+        danger: true,
+      }))
+    )
+      return;
+    setPanel(null);
+  }
+  function configurationFilesChanged() {
+    resource.reload();
+    if (inlineAction) {
+      setInlineNotice('受控文件已更新；不代表已导入或验证。');
+      setInlineExpanded(false);
+    }
+  }
+  const saveConfiguration = (patch: Partial<ProjectConfiguration>, taskId?: string) =>
+    action(
+      '项目配置已保存',
+      () =>
+        requestJson(
+          taskId
+            ? `/api/projects/${projectId}/environment-generation/${taskId}/apply`
+            : `/api/projects/${projectId}/configuration`,
+          { method: 'PUT', body: JSON.stringify(patch) },
+        ),
+      () => setDraft(null),
+      patch.runtimeMode
+        ? `运行方式已保存：${{ managed: '罗网启动项目', external: '已有测试环境', 'repository-only': '仅仓库测试' }[patch.runtimeMode]}`
+        : '项目配置已保存',
+    );
+  const configurationContent =
+    data &&
+    configuration &&
+    (section === 'files' ? (
+      <ProjectManagedFilesSettings
+        embedded={inlineAction !== null}
+        onEditorStateChange={setFileEditorState}
+        projectId={projectId}
+        files={data.detail.managedFiles.filter((file) => file.purpose !== 'data')}
+        disabled={locked || Boolean(busy) || preparing}
+        onChanged={configurationFilesChanged}
+      />
+    ) : (
+      <SettingsSection
+        embedded={inlineAction !== null}
+        onFileEditorStateChange={setFileEditorState}
+        section={section}
+        data={data}
+        configuration={configuration}
+        displayName={currentName}
+        secrets={secrets}
+        busy={Boolean(busy) || preparing}
+        locked={locked}
+        onConfiguration={setDraft}
+        onFilesChanged={configurationFilesChanged}
+        onDisplayName={setDisplayName}
+        onSecret={(key, value) => setSecrets((current) => ({ ...current, [key]: value }))}
+        onSaveProfile={(event) => {
+          event.preventDefault();
+          void action(
+            '基本资料已保存',
+            async () => {
+              await requestJson(`/api/projects/${projectId}/profile`, {
+                method: 'PUT',
+                body: JSON.stringify({ displayName: currentName }),
+              });
+              await onProjectChanged();
+            },
+            () => setDisplayName(null),
+          );
+        }}
+        onSaveConfiguration={saveConfiguration}
+        onSaveSecret={(key) => {
+          const value = secrets[key];
+          if (!value) return;
+          void action(
+            `${secretLabels[key]}已保存`,
+            () =>
+              requestJson(`/api/projects/${projectId}/secrets/${key}`, {
+                method: 'PUT',
+                body: JSON.stringify({ value }),
+              }),
+            () => setSecrets((current) => ({ ...current, [key]: '' })),
+          );
+        }}
+        onSaveTestAccount={() => {
+          if (!secrets.testUsername && !secrets.testPassword) return;
+          void action(
+            '测试账号已保存',
+            () =>
+              requestJson(`/api/projects/${projectId}/test-account`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  testUsername: secrets.testUsername ?? '',
+                  testPassword: secrets.testPassword ?? '',
+                }),
+              }),
+            () =>
+              setSecrets((current) => ({
+                ...current,
+                testUsername: '',
+                testPassword: '',
+              })),
+          );
+        }}
+        onDeleteSecret={setDeleteSecret}
+        onResourceBinding={(patch) =>
+          void action(
+            '连接资源已绑定',
+            () =>
+              requestJson(`/api/projects/${projectId}/resources`, {
+                method: 'PUT',
+                body: JSON.stringify(patch),
+              }),
+            () => {},
+            '连接资源已更新',
+            false,
+          )
+        }
+      />
+    ));
   return (
     <section className="page-content project-settings-page">
       <PageHeading title="项目设置" scope="当前项目" />
-      <div className="page-body settings-layout">
-        <nav className="settings-tabs" aria-label="项目设置分组">
-          {sections.map(([key, label]) => (
-            <AppLink
-              key={key}
-              to={{ name: 'project-settings', projectId, section: key }}
-              current={section === key}
-            >
-              {label}
-            </AppLink>
-          ))}
-        </nav>
-        <div className="settings-main">
-          <AppMessageFeedback success={message} error={error} />
-          <AsyncRegion
-            loading={resource.loading && !data}
-            error={!data ? resource.error : ''}
-            onRetry={resource.reload}
-          >
-            {data && configuration && (
-              <>
-                {locked && <LockNotice items={data.pending} />}
-                {section === 'files' ? (
-                  <ProjectManagedFilesSettings
-                    projectId={projectId}
-                    files={data.detail.managedFiles.filter((file) => file.purpose !== 'data')}
-                    disabled={locked || Boolean(busy)}
-                    onChanged={resource.reload}
-                  />
-                ) : (
-                  <SettingsSection
-                    section={section}
-                    data={data}
-                    configuration={configuration}
-                    displayName={currentName}
-                    secrets={secrets}
-                    busy={Boolean(busy)}
-                    locked={locked}
-                    onConfiguration={setDraft}
-                    onFilesChanged={resource.reload}
-                    onDisplayName={setDisplayName}
-                    onSecret={(key, value) =>
-                      setSecrets((current) => ({ ...current, [key]: value }))
-                    }
-                    onSaveProfile={(event) => {
-                      event.preventDefault();
-                      void action(
-                        '基本资料已保存',
-                        async () => {
-                          await requestJson(`/api/projects/${projectId}/profile`, {
-                            method: 'PUT',
-                            body: JSON.stringify({ displayName: currentName }),
-                          });
-                          await onProjectChanged();
-                        },
-                        () => setDisplayName(null),
+      <div className="page-body preparation-workspace">
+        <AppMessageFeedback success={message} error={error} />
+        <AsyncRegion
+          loading={resource.loading && !data}
+          error={!data ? resource.error : ''}
+          onRetry={resource.reload}
+        >
+          {data && configuration && (
+            <>
+              {locked && <LockNotice items={data.pending} />}
+              <AssistantGate
+                fallbackFooter={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => void openPanel('overview')}
+                  >
+                    高级配置
+                  </Button>
+                }
+              >
+                <ProjectEnvironmentEditor
+                  key={projectId}
+                  projectId={projectId}
+                  configuration={data.detail.configuration}
+                  recommendation={data.detail.environmentRecommendation}
+                  managedFiles={data.detail.managedFiles}
+                  disabled={locked || Boolean(busy)}
+                  hasUnsavedConfiguration={dirty || fileEditorState.busy}
+                  refreshKey={data}
+                  onSave={saveConfiguration}
+                  onOpenConfiguration={() => void openPanel('overview')}
+                  onWorkingChange={setPreparing}
+                  onOpenSettings={(action: PreparationAction) => {
+                    if (action === 'handoff-global')
+                      window.dispatchEvent(
+                        new CustomEvent('catchnet:assistant-handoff', {
+                          detail: { kind: 'global' },
+                        }),
                       );
-                    }}
-                    onSaveConfiguration={(patch, taskId) =>
-                      action(
-                        '项目配置已保存',
-                        () =>
-                          requestJson(
-                            taskId
-                              ? `/api/projects/${projectId}/environment-generation/${taskId}/apply`
-                              : `/api/projects/${projectId}/configuration`,
-                            {
-                              method: 'PUT',
-                              body: JSON.stringify(patch),
-                            },
-                          ),
-                        () => setDraft(null),
-                      )
-                    }
-                    onSaveSecret={(key) => {
-                      const value = secrets[key];
-                      if (!value) return;
-                      void action(
-                        `${secretLabels[key]}已保存`,
-                        () =>
-                          requestJson(`/api/projects/${projectId}/secrets/${key}`, {
-                            method: 'PUT',
-                            body: JSON.stringify({ value }),
-                          }),
-                        () => setSecrets((current) => ({ ...current, [key]: '' })),
+                    else if (action === 'initialize-scenarios' || action === 'formal-test')
+                      window.dispatchEvent(
+                        new CustomEvent('catchnet:assistant-handoff', {
+                          detail: {
+                            kind: 'test',
+                            projectId,
+                            initialization: action === 'initialize-scenarios',
+                          },
+                        }),
                       );
-                    }}
-                    onSaveTestAccount={() => {
-                      if (!secrets.testUsername && !secrets.testPassword) return;
-                      void action(
-                        '测试账号已保存',
-                        () =>
-                          requestJson(`/api/projects/${projectId}/test-account`, {
-                            method: 'PUT',
-                            body: JSON.stringify({
-                              testUsername: secrets.testUsername ?? '',
-                              testPassword: secrets.testPassword ?? '',
-                            }),
-                          }),
-                        () =>
-                          setSecrets((current) => ({
-                            ...current,
-                            testUsername: '',
-                            testPassword: '',
-                          })),
-                      );
-                    }}
-                    onDeleteSecret={setDeleteSecret}
-                    onResourceBinding={(patch) =>
-                      void action(
-                        '连接资源已绑定',
-                        () =>
-                          requestJson(`/api/projects/${projectId}/resources`, {
-                            method: 'PUT',
-                            body: JSON.stringify(patch),
-                          }),
-                        () => {},
-                      )
-                    }
-                  />
-                )}
-              </>
-            )}
-          </AsyncRegion>
-        </div>
+                    else if (
+                      [
+                        'general',
+                        'testing',
+                        'execution',
+                        'credentials',
+                        'automation',
+                        'files',
+                        'readiness',
+                      ].includes(action)
+                    )
+                      void openPanel(action as ProjectSettingSection, true);
+                  }}
+                  configurationFocusKey={`${inlineAction}:${inlineExpanded}`}
+                  configurationContent={
+                    inlineAction && (
+                      <section
+                        className="preparation-inline-configuration"
+                        aria-label="对话中的配置"
+                        tabIndex={-1}
+                      >
+                        <header className="preparation-inline-heading">
+                          <h3>
+                            {inlineAction === 'readiness'
+                              ? '依赖检查'
+                              : sections.find(([key]) => key === inlineAction)?.[1]}
+                          </h3>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            disabled={Boolean(busy) || fileEditorState.busy || preparing}
+                            onClick={() =>
+                              inlineExpanded ? void closeInline() : setInlineExpanded(true)
+                            }
+                          >
+                            {inlineExpanded ? '收起配置' : '继续修改'}
+                          </Button>
+                        </header>
+                        {inlineNotice && <p role="status">{inlineNotice} · 尚未证明测试通过</p>}
+                        {inlineExpanded &&
+                          (inlineAction === 'readiness' ? (
+                            <ProjectReadinessPage
+                              projectId={projectId}
+                              embedded
+                              onProjectChanged={onProjectChanged}
+                            />
+                          ) : (
+                            configurationContent
+                          ))}
+                        {error && <p role="alert">{error}</p>}
+                        <p className="preparation-inline-hint">
+                          保存只更新配置。可以先完成其他配置，再点击“继续分析”。
+                        </p>
+                      </section>
+                    )
+                  }
+                />
+              </AssistantGate>
+              {panel !== null && (
+                <Dialog
+                  open
+                  title={
+                    panel === 'overview'
+                      ? '配置与准备详情'
+                      : panel === 'readiness'
+                        ? '依赖检查'
+                        : `配置详情 · ${sections.find(([key]) => key === section)?.[1] ?? '项目配置'}`
+                  }
+                  onClose={() => void closePanel()}
+                >
+                  {panel === 'overview' ? (
+                    <div className="preparation-config-overview">
+                      <p>
+                        以下是已保存的设置，不代表环境或业务已验证。生成草案与文件在工作区“方案与文件”查看。
+                      </p>
+                      {(
+                        [
+                          [
+                            'general',
+                            '基本资料',
+                            `${data.detail.project.repositoryOwner}/${data.detail.project.repositoryName}`,
+                          ],
+                          [
+                            'testing',
+                            '测试规则',
+                            `语言 ${data.detail.configuration.language} · ${data.detail.configuration.scenarioMode}`,
+                          ],
+                          [
+                            'execution',
+                            '运行环境',
+                            `${data.detail.configuration.runtimeMode} · ${data.resources.executionServers.find((server) => server.id === data.detail.resources.executionServerId)?.name ?? '罗网本机'}`,
+                          ],
+                          [
+                            'credentials',
+                            '测试数据与账号',
+                            `账号${data.detail.secrets.testUsername.configured && data.detail.secrets.testPassword.configured ? '已配置（未证明可登录）' : '未完整配置'} · ${data.detail.managedFiles.filter((file) => file.purpose === 'data').length} 个数据文件`,
+                          ],
+                          [
+                            'automation',
+                            '触发规则',
+                            `提交触发${data.detail.configuration.triggerOnCommit ? '已启用' : '未启用'} · 定时${data.detail.configuration.cron || data.detail.configuration.scheduleIntervalSeconds ? '已配置' : '未配置'}`,
+                          ],
+                          [
+                            'files',
+                            '配置文件',
+                            `${data.detail.managedFiles.filter((file) => file.purpose !== 'data').length} 个受控文件 · 不回显秘密内容`,
+                          ],
+                          [
+                            'readiness',
+                            '依赖检查',
+                            '检查仓库、执行镜像与共享依赖；不等于应用或业务测试通过',
+                          ],
+                        ] as const
+                      ).map(([key, title, summary]) => (
+                        <section key={key}>
+                          <div>
+                            <h3>{title}</h3>
+                            <p>{summary}</p>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            onClick={() => void openPanel(key)}
+                          >
+                            查看 / 修改{title}
+                          </Button>
+                        </section>
+                      ))}
+                    </div>
+                  ) : panel === 'readiness' ? (
+                    <ProjectReadinessPage
+                      projectId={projectId}
+                      embedded
+                      onProjectChanged={onProjectChanged}
+                    />
+                  ) : (
+                    <>
+                      <div className="preparation-config-navigation">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          onClick={() => void openPanel('overview')}
+                        >
+                          返回配置总览
+                        </Button>
+                      </div>
+                      {configurationContent}
+                    </>
+                  )}
+                </Dialog>
+              )}
+            </>
+          )}
+        </AsyncRegion>
       </div>
       {deleteSecret && data && (
         <ConfirmDialog
@@ -307,6 +612,8 @@ export function ProjectSettingsPage({
 }
 
 function SettingsSection({
+  embedded = false,
+  onFileEditorStateChange,
   section,
   data,
   configuration,
@@ -325,6 +632,8 @@ function SettingsSection({
   onDeleteSecret,
   onResourceBinding,
 }: {
+  embedded?: boolean;
+  onFileEditorStateChange?: (state: { dirty: boolean; busy: boolean }) => void;
   section: ProjectSettingSection;
   data: SettingsData;
   configuration: ProjectConfiguration;
@@ -346,7 +655,7 @@ function SettingsSection({
   const disabled = busy || locked;
   if (section === 'general') {
     return (
-      <SettingsPanel title="基本资料">
+      <SettingsPanel embedded={embedded} title="基本资料">
         <form className="form-grid profile-grid" onSubmit={onSaveProfile}>
           <Field
             label="项目显示名称"
@@ -393,7 +702,7 @@ function SettingsSection({
   }
   if (section === 'testing') {
     return (
-      <SettingsPanel title="测试策略">
+      <SettingsPanel embedded={embedded} title="测试策略">
         <form
           className="form-grid"
           onSubmit={(event) => {
@@ -474,7 +783,7 @@ function SettingsSection({
   }
   if (section === 'execution') {
     return (
-      <SettingsPanel title="运行环境">
+      <SettingsPanel embedded={embedded} title="运行环境">
         <div className="settings-stack">
           <form
             className="settings-fields"
@@ -541,19 +850,6 @@ function SettingsSection({
               </Button>
             </div>
           </form>
-          {configuration.runtimeMode === 'managed' && (
-            <ProjectEnvironmentEditor
-              projectId={data.detail.project.projectId}
-              recommendation={data.detail.environmentRecommendation}
-              configuration={data.detail.configuration}
-              hasUnsavedConfiguration={
-                JSON.stringify(configuration) !== JSON.stringify(data.detail.configuration)
-              }
-              managedFiles={data.detail.managedFiles}
-              disabled={disabled}
-              onSave={onSaveConfiguration}
-            />
-          )}
           {configuration.runtimeMode === 'external' && (
             <form
               className="settings-fields"
@@ -711,7 +1007,10 @@ function SettingsSection({
                       onChange={(event) =>
                         onConfiguration({
                           ...configuration,
-                          runtime: { ...configuration.runtime, composeFile: event.target.value },
+                          runtime: {
+                            ...configuration.runtime,
+                            composeFile: event.target.value,
+                          },
                         })
                       }
                     />
@@ -756,7 +1055,10 @@ function SettingsSection({
                       onChange={(event) =>
                         onConfiguration({
                           ...configuration,
-                          runtime: { ...configuration.runtime, commandService: event.target.value },
+                          runtime: {
+                            ...configuration.runtime,
+                            commandService: event.target.value,
+                          },
                         })
                       }
                     />
@@ -813,7 +1115,9 @@ function SettingsSection({
               className="settings-stack"
               onSubmit={(event) => {
                 event.preventDefault();
-                onSaveConfiguration({ browserAllowedOrigins: configuration.browserAllowedOrigins });
+                onSaveConfiguration({
+                  browserAllowedOrigins: configuration.browserAllowedOrigins,
+                });
               }}
             >
               <Field label="浏览器额外来源">
@@ -842,7 +1146,7 @@ function SettingsSection({
   }
   if (section === 'automation')
     return (
-      <SettingsPanel title="触发规则">
+      <SettingsPanel embedded={embedded} title="触发规则">
         <ProjectTriggerSettings
           configuration={configuration}
           disabled={disabled}
@@ -852,13 +1156,14 @@ function SettingsSection({
       </SettingsPanel>
     );
   return (
-    <SettingsPanel title="测试数据">
+    <SettingsPanel embedded={embedded} title="测试数据">
       <div className="settings-stack">
         <ProjectManagedFilesSettings
           projectId={data.detail.project.projectId}
           files={data.detail.managedFiles.filter((file) => file.purpose === 'data')}
           disabled={disabled}
           onChanged={onFilesChanged}
+          onEditorStateChange={onFileEditorStateChange}
           title="初始数据文件"
           defaultPurpose="data"
           embedded
@@ -871,16 +1176,18 @@ function SettingsSection({
                 ? '独立环境优先由罗网按方案准备合成账号。只有需要复用已有测试身份时才手动填写；保存凭据不代表已创建账号或验证登录。'
                 : '提供已有非生产环境的测试身份。保存凭据不代表账号可以登录。'}
             </p>
-            <AppLink
-              className="text-link"
-              to={{
-                name: 'project-settings',
-                projectId: data.detail.project.projectId,
-                section: 'execution',
-              }}
-            >
-              返回项目测试准备
-            </AppLink>
+            {!embedded && (
+              <AppLink
+                className="text-link"
+                to={{
+                  name: 'project-settings',
+                  projectId: data.detail.project.projectId,
+                  section: 'execution',
+                }}
+              >
+                返回项目测试准备
+              </AppLink>
+            )}
           </header>
           <form
             className="settings-stack"
@@ -1042,21 +1349,25 @@ function ProjectSecretEditor({
 }
 
 function SettingsPanel({
+  embedded = false,
   title,
   description,
   children,
 }: {
+  embedded?: boolean;
   title: string;
   description?: string;
   children: ReactNode;
 }) {
   return (
-    <section className="settings-panel">
-      <header>
-        <span className="scope-label">项目设置</span>
-        <h2>{title}</h2>
-        {description && <p>{description}</p>}
-      </header>
+    <section className={embedded ? 'preparation-inline-fields' : 'settings-panel'}>
+      {!embedded && (
+        <header>
+          <span className="scope-label">项目设置</span>
+          <h2>{title}</h2>
+          {description && <p>{description}</p>}
+        </header>
+      )}
       {children}
     </section>
   );
