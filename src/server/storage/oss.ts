@@ -57,6 +57,8 @@ export interface OssObjectMetadata {
 }
 
 export interface OssAdapter {
+  /** The evidence transport contract is shared with immutable local snapshots. */
+  readonly storageKind?: 'local' | 'oss';
   isConfigured(): boolean;
   objectKey(runId: string, filename: string): string;
   stableUrlForKey(key: string): string;
@@ -103,7 +105,7 @@ export class OssError extends Error {
 
 /** Upload a fixed byte snapshot; never reopen a producer's mutable file after sanitization. */
 export async function uploadEvidenceBody(
-  oss: Pick<OssAdapter, 'objectKey' | 'putObject' | 'stableUrlForKey'>,
+  oss: Pick<OssAdapter, 'objectKey' | 'putObject' | 'stableUrlForKey' | 'storageKind'>,
   runId: string,
   filename: string,
   body: Buffer,
@@ -117,6 +119,7 @@ export async function uploadEvidenceBody(
   await oss.putObject(key, body, contentType);
   return {
     id: encodeObjectKey(key),
+    ...(oss.storageKind === 'local' ? { storage: 'local' as const } : {}),
     filename,
     objectKey: key,
     url: oss.stableUrlForKey(key),

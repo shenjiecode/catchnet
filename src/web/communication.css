@@ -1,0 +1,133 @@
+.communication-figure,
+.communication-results {
+  min-width: 0;
+  margin: 16px 0;
+  color: var(--lw-ink);
+}
+.communication-figure figcaption,
+.communication-results figcaption {
+  margin-bottom: 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.communication-table,
+.communication-diagram-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+.communication-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.communication-table th,
+.communication-table td {
+  min-width: 90px;
+  max-width: 360px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--lw-line);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.communication-table th {
+  background: var(--lw-paper-soft);
+  font-weight: 600;
+}
+.communication-diagram-scroll {
+  padding: 4px;
+  background: var(--lw-paper);
+}
+.communication-diagram-scroll svg {
+  display: block;
+  max-width: none;
+  font-family: inherit;
+  font-size: 13px;
+}
+.communication-node rect,
+.communication-node polygon {
+  fill: var(--lw-paper);
+  stroke: var(--lw-ink);
+  stroke-width: 1.5;
+}
+.communication-node-decision polygon {
+  fill: var(--lw-paper-soft);
+}
+.communication-figure text {
+  fill: var(--lw-ink);
+}
+.communication-edge polyline,
+.communication-edge path {
+  fill: none;
+  stroke: var(--lw-ink);
+  stroke-width: 1.5;
+}
+.communication-edge text {
+  paint-order: stroke;
+  stroke: var(--lw-paper);
+  stroke-width: 5px;
+  stroke-linejoin: round;
+}
+.communication-lifeline {
+  stroke: var(--lw-line);
+  stroke-dasharray: 5 5;
+}
+.communication-figure marker path {
+  fill: var(--lw-ink);
+}
+.communication-figure details {
+  margin-top: 8px;
+  font-size: 12px;
+}
+.communication-figure summary {
+  cursor: pointer;
+  color: var(--lw-muted);
+}
+.communication-figure pre {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre;
+}
+.communication-results ul {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  list-style: none;
+}
+.communication-results li {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+}
+.communication-results li strong {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.communication-bar-track {
+  display: block;
+  height: 10px;
+  background: var(--lw-paper-soft);
+}
+.communication-bar {
+  display: block;
+  height: 100%;
+}
+.communication-bar-passed {
+  background: var(--lw-ink);
+}
+.communication-bar-failed {
+  background: var(--lw-red);
+}
+.communication-bar-blocked {
+  background: var(--lw-muted);
+}
+.assistant-source-details {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.assistant-source-details summary {
+  cursor: pointer;
+}

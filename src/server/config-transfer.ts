@@ -85,11 +85,14 @@ export function parseConfigurationYaml(source: unknown): ImportedConfiguration {
   const local = requireObject(harness.local, 'harness.local');
   const mcp = requireObject(harness.mcp, 'harness.mcp');
   const oss = requireObject(harness.oss, 'harness.oss');
-  assertExactKeys(agents, AGENT_GROUP_KEYS, 'harness.agents');
+  assertExactKeys(agents, AGENT_GROUP_KEYS, 'harness.agents', ['assistant']);
   assertExactKeys(local, LOCAL_KEYS, 'harness.local');
   assertExactKeys(mcp, MCP_KEYS, 'harness.mcp');
   assertExactKeys(oss, OSS_KEYS, 'harness.oss');
-  for (const role of AGENT_GROUP_KEYS) {
+  for (const role of [
+    ...AGENT_GROUP_KEYS,
+    ...(agents.assistant === undefined ? [] : ['assistant']),
+  ]) {
     assertExactKeys(
       requireObject(agents[role], `harness.agents.${role}`),
       AGENT_KEYS,

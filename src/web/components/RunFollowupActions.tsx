@@ -97,7 +97,7 @@ export function RunFollowupActions({
             {
               {
                 harness: '系统记录',
-                reviewer: 'Reviewer 审核',
+                reviewer: '复核测试结果',
                 administrator: '管理员操作',
                 'historical-unknown': '记录未提供机器原因',
               }[problem.source]
@@ -153,7 +153,7 @@ export function RunFollowupActions({
           open
           title="确认重新测试当前版本"
           error={error}
-          message={`项目 ${projectId}，来源 Run ${run.runId}，原 target ${run.targetCommit ?? '未知'}。创建新请求并在认领时固定当前场景分支提交，版本或配置可能已变化；不会覆盖原报告，也不会重复原来源分支合并。`}
+          message={`项目 ${projectId}，来源测试记录 ${run.runId}，原测试版本 ${run.targetCommit ?? '未知'}。创建新请求并在认领时固定当前场景分支提交，版本或配置可能已变化；不会覆盖原报告，也不会重复原来源分支合并。`}
           confirmLabel={pending ? '正在提交…' : '创建新测试'}
           onConfirm={() => void perform('retest')}
           onClose={() => {

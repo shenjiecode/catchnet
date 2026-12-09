@@ -11,6 +11,12 @@
   --lw-green-soft: color-mix(in srgb, var(--lw-green) 10%, var(--lw-paper));
   --lw-amber: #9a5b0b;
   --lw-focus: #e51c23;
+  --lw-assistant-width: 440px;
+  --lw-assistant-character-height: 176px;
+  --lw-assistant-character-width: 132px;
+  --lw-preparation-edge: color-mix(in srgb, var(--lw-ink) 19%, var(--lw-paper));
+  --lw-preparation-shadow: color-mix(in srgb, var(--lw-ink) 12%, var(--lw-paper));
+  --lw-preparation-accent-wash: color-mix(in srgb, var(--lw-red) 7%, var(--lw-paper));
   --lw-display: 'Arial Narrow', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --lw-body: Inter, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --lw-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;

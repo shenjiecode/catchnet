@@ -64,11 +64,20 @@ export interface ConnectionResourceService {
   createExecutionServer(input: Record<string, unknown>): ExecutionServer;
   updateExecutionServer(id: string, input: Record<string, unknown>): ExecutionServer;
   deleteExecutionServer(id: string): void;
-  confirmExecutionServerFingerprint(id: string, fingerprint: unknown): ExecutionServer;
+  confirmExecutionServerFingerprint(
+    id: string,
+    fingerprint: unknown,
+    options?: { revision: number; firstUseOnly?: boolean },
+  ): ExecutionServer;
   recordExecutionServerCheck(
     id: string,
-    input: { fingerprint: unknown; capabilities: unknown },
+    input: { fingerprint: unknown; capabilities: unknown; revision?: number },
   ): ExecutionServer;
+  recordExecutionServerCheckFailure(
+    id: string,
+    revision: number,
+    status?: 'unavailable' | 'changed',
+  ): void;
   executionServerConnection(
     id: string,
   ): ExecutionServer & { password?: string; privateKey?: string; privateKeyPassphrase?: string };
@@ -340,8 +349,12 @@ export function createConnectionResourceService(input: {
       return requireExecutionServer(serverId);
     },
 
-    confirmExecutionServerFingerprint(serverId, value) {
-      requireExecutionServer(serverId);
+    confirmExecutionServerFingerprint(serverId, value, options) {
+      const current = requireExecutionServer(serverId);
+      if (options && current.revision !== options.revision)
+        throw new ConfigurationError('服务器配置已变化，请重新验证');
+      if (options?.firstUseOnly && current.hostFingerprint)
+        throw new ConfigurationError('已有 SSH 指纹不能自动覆盖，请重新确认服务器身份');
       assertResourceMutable('server', serverId);
       const fingerprint = sshFingerprint(value);
       input.database
@@ -355,6 +368,8 @@ export function createConnectionResourceService(input: {
 
     recordExecutionServerCheck(serverId, value) {
       const current = requireExecutionServer(serverId);
+      if (value.revision !== undefined && current.revision !== value.revision)
+        throw new ConfigurationError('服务器配置已变化，请按最新配置重新验证');
       const fingerprint = sshFingerprint(value.fingerprint);
       const capabilities = executionCapabilities(value.capabilities);
       const status = !current.hostFingerprint
@@ -369,6 +384,14 @@ export function createConnectionResourceService(input: {
         )
         .run(status, JSON.stringify(capabilities), timestamp, timestamp, serverId);
       return requireExecutionServer(serverId);
+    },
+
+    recordExecutionServerCheckFailure(serverId, revision, status = 'unavailable') {
+      input.database
+        .prepare(
+          'UPDATE execution_servers SET health_status = ?, capabilities_json = NULL, checked_at = ? WHERE server_id = ? AND revision = ?',
+        )
+        .run(status, now(), serverId, revision);
     },
 
     executionServerConnection(serverId) {

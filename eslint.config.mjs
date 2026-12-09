@@ -13,7 +13,7 @@ export default tseslint.config(
       '.cache/**',
       'test-results/**',
       'playwright-report/**',
-      'prototypes/**', // isolated static design demos; not shipped in the product bundle
+      'docs/archive/**', // archived historical design prototypes and reviews
     ],
   },
   eslint.configs.recommended,

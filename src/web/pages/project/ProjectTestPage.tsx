@@ -8,6 +8,7 @@ import type {
   RunSummary,
   WorkspaceResponse,
 } from '../../../shared/types';
+import { displayUserTerms } from '../../../shared/assistant-presentation';
 import { requestJson, toUserMessage } from '../../api';
 import { AppLink } from '../../app/navigation';
 import { useResource } from '../../app/resource';
@@ -38,6 +39,21 @@ type PendingRequest =
       sourceRef: string;
       initialization: boolean;
     };
+
+function readAssistantHandoff(
+  projectId: string,
+): { projectId: string; initialization: boolean } | null {
+  try {
+    const value = JSON.parse(
+      sessionStorage.getItem('catchnet:assistant-test-handoff') ?? 'null',
+    ) as { projectId?: unknown; initialization?: unknown } | null;
+    return value?.projectId === projectId && typeof value.initialization === 'boolean'
+      ? { projectId, initialization: value.initialization }
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 const loadError = (cause: unknown) => toUserMessage(cause, '测试状态读取失败');
 
@@ -71,7 +87,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
     [projectId],
   );
   const resource = useResource(`project-test:${projectId}`, load, loadError);
-  const [showIdle, setShowIdle] = useState(false);
+  const [showIdle, setShowIdle] = useState(() => readAssistantHandoff(projectId) !== null);
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -91,7 +107,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
   }, [resource.reload]);
 
   useEffect(() => {
-    setShowIdle(false);
+    setShowIdle(readAssistantHandoff(projectId) !== null);
     setPendingRequest(null);
     setMessage('');
     setActionError('');
@@ -207,7 +223,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
               .map((item) => (
                 <div key={item.queueId} className="content-block">
                   <p>
-                    请求 #{item.queueId} · {item.runId ?? '尚未创建 Run'}
+                    请求 #{item.queueId} · {item.runId ?? '尚未创建测试记录'}
                   </p>
                   <StopRequestButton
                     projectId={projectId}
@@ -292,9 +308,26 @@ function IdleState({
   onRequest: (request: PendingRequest) => void;
 }) {
   const [mode, setMode] = useState<'current' | 'merge'>('current');
-  const [request, setRequest] = useState('');
+  const [handoff] = useState(() => {
+    try {
+      const value = JSON.parse(
+        sessionStorage.getItem('catchnet:assistant-test-handoff') ?? 'null',
+      ) as { projectId?: string; initialization?: boolean } | null;
+      return value?.projectId === data.detail.project.projectId ? value : null;
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    if (handoff) sessionStorage.removeItem('catchnet:assistant-test-handoff');
+  }, [handoff]);
+  const [request, setRequest] = useState(
+    handoff?.initialization
+      ? '根据固定源码、已保存准备方案和现有场景建立或维护长期测试基线；分别记录设计、执行及通过范围。'
+      : '',
+  );
   const [sourceRef, setSourceRef] = useState('');
-  const [initialization, setInitialization] = useState(false);
+  const [initialization, setInitialization] = useState(handoff?.initialization === true);
   const [confirmed, setConfirmed] = useState(false);
   const blockers = readinessBlockers(data);
   const disabled = blockers.length > 0;
@@ -495,7 +528,7 @@ function RunningState({
           <ActivityList activities={activities} />
           {(run.blockingReasons ?? []).map((reason) => (
             <p className="notice notice-warning" key={reason}>
-              {reason}
+              {displayUserTerms(reason)}
             </p>
           ))}
         </section>
@@ -521,7 +554,11 @@ function CompletedState({
       <div>
         <StatusLabel tone={tone}>{label}</StatusLabel>
         <h2 id="completed-title">{run.request}</h2>
-        <p>{run.errorMessage || `固定提交 ${shortSha(run.targetCommit)} 的测试已经结束。`}</p>
+        <p>
+          {displayUserTerms(
+            run.errorMessage || `版本 ${shortSha(run.targetCommit)} 的测试已经结束。`,
+          )}
+        </p>
         <div className="page-actions">
           <AppLink
             className="button inline-button"
@@ -580,7 +617,7 @@ function ActivityList({ activities }: { activities: RunActivity[] }) {
       {activities.map((activity, index) => (
         <li key={`${activity.at}:${activity.code ?? activity.kind}:${index}`}>
           <time dateTime={activity.at}>{formatDate(activity.at)}</time>
-          <span>{activity.message}</span>
+          <span>{displayUserTerms(activity.message)}</span>
         </li>
       ))}
     </ol>
@@ -593,10 +630,10 @@ function stageState(
   const labels = [
     '排队',
     '准备目标',
-    'Main · 规划',
-    'Runner',
-    'Reviewer',
-    'Main · 最终汇总',
+    '制定测试计划',
+    '执行测试',
+    '复核测试结果',
+    '整理测试报告',
     '数据清理',
     '归档与索引',
   ];
@@ -670,11 +707,11 @@ function requestKindLabel(kind: OperationsQueueItem['requestKind']) {
 function roleLabel(phase: RunPhase) {
   return {
     preparing: '准备目标',
-    'main-a': 'Main · 规划',
-    runner: 'Runner',
-    reviewer: 'Reviewer',
-    'main-b': 'Main · 最终汇总',
-    finalizing: 'Harness 收尾',
+    'main-a': '制定测试计划',
+    runner: '执行测试',
+    reviewer: '复核测试结果',
+    'main-b': '整理测试报告',
+    finalizing: '测试收尾',
     completed: '已完成',
     failed: '执行失败',
     interrupted: '已中断',

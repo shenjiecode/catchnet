@@ -77,6 +77,7 @@ const TASK_SEMANTIC_FIELDS = [
 ] as const;
 
 export interface ProjectConfigurationStore {
+  revision?(projectId: string): number;
   get(projectId: string): ProjectConfiguration;
   repositoryUrl(projectId: string): string;
   update(projectId: string, input: unknown): ProjectConfiguration;
@@ -137,6 +138,15 @@ export function createProjectConfigurationStore(
   }
 
   return {
+    revision(projectId) {
+      return (
+        (
+          database
+            .prepare('SELECT config_revision FROM projects WHERE project_id=?')
+            .get(projectId) as { config_revision: number } | undefined
+        )?.config_revision ?? 0
+      );
+    },
     get(projectId) {
       return read(projectId).config;
     },

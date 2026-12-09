@@ -42,6 +42,8 @@ export interface HarnessConfig {
   providerBaseUrl: string;
   modelProviders: ModelProviderSource[];
   agents: {
+    /** Absent in pre-assistant configurations; never implicitly copied from Main. */
+    assistant?: AgentConfig;
     main: AgentConfig;
     runner: AgentConfig;
     reviewer: AgentConfig;
@@ -212,6 +214,8 @@ export function screenshotInspectionLabel(
 }
 
 export interface EvidenceReference {
+  /** Absence denotes an existing cloud reference; never infer history from current settings. */
+  storage?: 'local' | 'oss';
   id: string;
   filename: string;
   objectKey: string;

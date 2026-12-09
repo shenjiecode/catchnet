@@ -7,6 +7,7 @@ import { createProjectRepositoryService } from '../repository/service.js';
 import { createProviderAdapter } from '../runs/provider.js';
 import { createPlaywrightMcpAdapter } from '../browser/playwright-mcp.js';
 import { createOssAdapter } from '../storage/oss.js';
+import { createProjectLocalEvidenceAdapter } from '../storage/local-evidence.js';
 import type { ScopedSecretStore } from '../security/scoped-secret-store.js';
 import type { ProjectConfigurationStore } from './configuration.js';
 import type { ProjectConfiguration } from './configuration.js';
@@ -39,6 +40,7 @@ export function createLiveProjectReadinessAdapters(input: {
   checkProvider?: (projectId: string) => Promise<boolean>;
   checkBrowser?: () => Promise<boolean>;
   checkOss?: (projectId: string) => Promise<boolean>;
+  checkLocalEvidence?: (projectId: string) => Promise<boolean>;
   checkExecution?: (input: { locationId: string; compose: boolean }) => Promise<boolean>;
   branchHead?: (projectId: string, branch: string) => Promise<string | null>;
 }): ProjectReadinessDependencies {
@@ -115,15 +117,27 @@ export function createLiveProjectReadinessAdapters(input: {
                 return adapter.isEnabled() && (await adapter.checkConnectivity()).status === 'ok';
               })();
       if (!browser) return failed('deployment', '浏览器执行能力检查失败');
-      const oss = input.checkOss
-        ? await input.checkOss(id)
-        : await (async () => {
-            const adapter = createOssAdapter(input.deployment, runtimeSecrets);
-            return adapter.isConfigured() && (await adapter.checkConnectivity()).status === 'ok';
-          })();
-      return oss
-        ? ok('deployment', '模型、浏览器和 OSS 已检查')
-        : failed('deployment', 'OSS 检查失败');
+      const cloud = createOssAdapter(input.deployment, runtimeSecrets);
+      if (cloud.isConfigured()) {
+        const ready = input.checkOss
+          ? await input.checkOss(id)
+          : (await cloud.checkConnectivity()).status === 'ok';
+        return ready
+          ? ok('deployment', '模型、浏览器和云端证据存储已检查')
+          : failed('deployment', '已启用的 OSS 检查失败');
+      }
+      const ready = input.checkLocalEvidence
+        ? await input.checkLocalEvidence(id)
+        : (
+            await createProjectLocalEvidenceAdapter(
+              input.database,
+              id,
+              input.deployment.getHarness().local.reportDir,
+            ).checkConnectivity()
+          ).status === 'ok';
+      return ready
+        ? ok('deployment', '模型、浏览器和本机证据存储已检查（OSS 可选）')
+        : failed('deployment', '本机证据存储不可读写');
     },
     async checkEnvironment(_project, config) {
       const result = await checkEnvironmentAccess(config.baseUrl, request);

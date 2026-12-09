@@ -165,7 +165,7 @@ try {
     await providerSection.getByRole('button', { name: '保存并测试', exact: true }).click();
     await page.getByText('模型 Provider 与模型：Provider 可用', { exact: true }).waitFor();
 
-    const reviewerCard = page.locator('.agent-card').filter({ hasText: 'Reviewer' });
+    const reviewerCard = page.locator('.agent-card').filter({ hasText: '质量审核员' });
     await reviewerCard.getByText('需要视觉', { exact: true }).waitFor();
     await reviewerCard.getByLabel('模型').fill('unknown-reviewer-model');
     await reviewerCard.getByText('未匹配当前 Provider 目录', { exact: false }).waitFor();
@@ -228,7 +228,7 @@ try {
 
     await page.getByRole('button', { name: '当前测试', exact: true }).click();
     await page.getByRole('heading', { name: /当前测试 · Runner/ }).waitFor();
-    await page.getByText('Runner 正在执行场景', { exact: true }).waitFor();
+    await page.getByText('测试工程师 正在执行场景', { exact: true }).waitFor();
     await page.getByText('AUTH-LOGIN-001', { exact: true }).waitFor();
     assert.equal(await page.getByText('fixture-provider-secret', { exact: false }).count(), 0);
 
@@ -248,8 +248,8 @@ try {
     await page.getByRole('button', { name: '筛选', exact: true }).click();
     await page.getByText('没有符合筛选条件的场景', { exact: false }).waitFor();
 
-    await page.getByRole('button', { name: 'Runs', exact: true }).click();
-    await page.getByRole('heading', { name: '测试 Runs' }).waitFor();
+    await page.getByRole('button', { name: '测试记录', exact: true }).click();
+    await page.getByRole('heading', { name: '测试记录' }).waitFor();
     await page.locator('.run-table tbody tr').first().waitFor();
     assert.equal(await page.locator('.run-table tbody tr').count(), 4);
     for (const result of ['passed', 'failed', 'blocked', '进行中']) {

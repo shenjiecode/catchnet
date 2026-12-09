@@ -14,6 +14,9 @@ import { runDetailTabs } from '../../app/route';
 import { useResource } from '../../app/resource';
 import { AsyncRegion } from '../../components/AsyncRegion';
 import { MarkdownView } from '../../components/MarkdownView';
+import { ResultDistribution } from '../../components/ui';
+import { displayUserTerms } from '../../../shared/assistant-presentation';
+import { reportNarrative, reportResultData } from '../../../shared/visual-explanation';
 import { PageHeading } from '../../components/PageHeading';
 import { StatusLabel } from '../../components/StatusLabel';
 import { StopRequestButton } from '../../components/StopRequestButton';
@@ -172,7 +175,7 @@ export function ProjectRunPage({
                               {item.runId}
                             </AppLink>
                           ) : (
-                            '尚未创建 Run'
+                            '尚未创建测试记录'
                           )}{' '}
                           · {compareTarget(data.run.targetCommit, item.resolvedTargetCommit)} ·
                           配置：{compareRevision(data.queue?.configRevision, item.configRevision)}
@@ -223,9 +226,9 @@ function RunTab({
     case 'review':
       return (
         <ArtifactTab
-          title="AI Reviewer 审核"
+          title="质量审核"
           content={data.run.artifacts['review.md']}
-          empty="没有 Reviewer 审核工件。"
+          empty="尚无质量审核记录。"
         />
       );
     case 'report':
@@ -251,11 +254,15 @@ function SummaryTab({ run }: { run: OperationsRunDetail }) {
           <RunStatus run={run} />
           <h2 id="run-verdict-title">{resultLabel(run)}</h2>
         </div>
-        <p>{run.errorMessage || run.blockingReasons?.join('；') || '测试已按记录完成。'}</p>
+        <p>
+          {displayUserTerms(
+            run.errorMessage || run.blockingReasons?.join('；') || '测试已按记录完成。',
+          )}
+        </p>
       </section>
       {cleanupWarnings.map((activity) => (
         <p className="notice notice-warning" key={`${activity.at}:${activity.code}`}>
-          数据清理告警：{activity.message}。该告警不改写正式测试结论。
+          数据清理告警：{displayUserTerms(activity.message)}。该告警不改写正式测试结论。
         </p>
       ))}
       <div className="overview-grid">
@@ -265,10 +272,10 @@ function SummaryTab({ run }: { run: OperationsRunDetail }) {
           </div>
           <dl className="fact-list">
             <Fact label="触发来源" value={triggerLabel(run.trigger)} />
-            <Fact label="base commit" value={run.baseCommit ?? '无'} mono />
-            <Fact label="target commit" value={run.targetCommit ?? '尚未固定'} mono />
+            <Fact label="对比起点版本" value={run.baseCommit ?? '无'} mono />
+            <Fact label="本次测试版本" value={run.targetCommit ?? '尚未固定'} mono />
             <Fact
-              label="included commits"
+              label="纳入的提交"
               value={run.includedCommits.length ? run.includedCommits.join(', ') : '无'}
               mono
             />
@@ -309,7 +316,7 @@ function SummaryTab({ run }: { run: OperationsRunDetail }) {
               label="运行入口"
               value={
                 run.execution?.baseUrl
-                  ? `${run.execution.baseUrl}${run.execution.cleanupState === 'released' ? '（已失效）' : '（仅 Run 期间有效）'}`
+                  ? `${run.execution.baseUrl}${run.execution.cleanupState === 'released' ? '（已失效）' : '（仅本次测试期间有效）'}`
                   : '无应用入口'
               }
             />
@@ -396,9 +403,7 @@ function ScenariosTab({ projectId, run }: { projectId: string; run: OperationsRu
                   <ResultStatus result={item.result} />
                 </td>
                 <td>
-                  {run.evidence?.length
-                    ? `${run.evidence.length} 个 Run 证据对象`
-                    : '没有已登记证据'}
+                  {run.evidence?.length ? `${run.evidence.length} 个测试证据` : '没有已登记证据'}
                 </td>
               </tr>
             ))}
@@ -426,7 +431,7 @@ function ArtifactTab({
         <h2>{title}</h2>
       </header>
       {content ? (
-        <MarkdownView content={content} label={title} />
+        <MarkdownView content={content} label={title} userTerms />
       ) : (
         <p className="empty-line">{empty}</p>
       )}
@@ -436,6 +441,7 @@ function ArtifactTab({
 
 function ReportTab({ run, report }: { run: OperationsRunDetail; report: IndexedReport | null }) {
   const content = report?.content ?? run.artifacts['report.md'];
+  const displayFacts = content ? reportResultData(content) : null;
   return (
     <section className="detail-panel">
       <header>
@@ -448,7 +454,8 @@ function ReportTab({ run, report }: { run: OperationsRunDetail; report: IndexedR
       </header>
       {content ? (
         <>
-          <MarkdownView content={content} label="正式报告渲染视图" />
+          <ResultDistribution rows={displayFacts?.rows} result={displayFacts?.result} />
+          <MarkdownView content={reportNarrative(content)} label="正式报告渲染视图" userTerms />
           <details className="markdown-source">
             <summary>查看 Markdown 原文</summary>
             <pre>{content}</pre>
@@ -514,14 +521,24 @@ function EvidenceItem({
         {image && !failed ? (
           <img src={url} alt={`证据 ${evidence.filename}`} onError={() => setFailed(true)} />
         ) : (
-          <span>{failed ? '证据读取失败' : '非图片证据'}</span>
+          <span>
+            {failed
+              ? evidence.storage === 'local'
+                ? '本机证据不可用：可能已过期清理或读取异常'
+                : '证据读取失败'
+              : '非图片证据'}
+          </span>
         )}
       </div>
       <h3>{evidence.filename}</h3>
       <dl className="evidence-meta">
+        <Fact
+          label="保存位置"
+          value={evidence.storage === 'local' ? '本机（按保留期清理）' : '云端对象存储'}
+        />
         <Fact label="类型" value={evidence.contentType} />
         <Fact label="大小" value={formatBytes(evidence.sizeBytes)} />
-        <Fact label="生成时间" value={formatDate(evidence.uploadedAt)} />
+        <Fact label="存证时间" value={formatDate(evidence.uploadedAt)} />
         <Fact label="SHA-256" value={evidence.sha256} mono />
         <Fact label="完整性" value={evidence.sha256 ? '已登记对象哈希' : '缺失'} />
         {evidence.screenshotInspection && (
@@ -544,9 +561,9 @@ function TechnicalTab({ projectId, run }: { projectId: string; run: OperationsRu
       <details className="technical-record" open>
         <summary>完整标识</summary>
         <dl className="fact-list">
-          <Fact label="Run ID" value={run.runId} mono />
+          <Fact label="测试记录编号" value={run.runId} mono />
           <Fact label="projectId" value={projectId} mono />
-          <Fact label="target commit" value={run.targetCommit ?? '无'} mono />
+          <Fact label="本次测试版本" value={run.targetCommit ?? '无'} mono />
           <Fact label="工件" value={run.artifactNames.join(', ') || '无'} />
           <Fact label="场景 PR" value={run.archive?.scenarioStatus ?? '无'} />
           <Fact label="归档重试" value={run.archive?.archiveStatus ?? '无'} />

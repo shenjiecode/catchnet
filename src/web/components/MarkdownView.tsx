@@ -1,6 +1,34 @@
+import { Children, isValidElement, type ReactNode } from 'react';
 import Markdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { userTermAliases } from '../../shared/assistant-presentation';
+import { VisualExplanation } from './VisualExplanation';
 
 const components: Components = {
+  table({ children }) {
+    return (
+      <div
+        className="communication-table"
+        role="region"
+        aria-label="数据表格，可横向滚动"
+        tabIndex={0}
+      >
+        <table>{children}</table>
+      </div>
+    );
+  },
+  pre({ children }) {
+    const parts = Children.toArray(children);
+    const child = parts[0];
+    if (
+      parts.length === 1 &&
+      isValidElement<{ className?: string; children?: ReactNode }>(child) &&
+      child.props.className?.split(/\s+/).includes('language-mermaid') &&
+      typeof child.props.children === 'string'
+    )
+      return <VisualExplanation source={child.props.children} />;
+    return <pre>{children}</pre>;
+  },
   h1({ children }) {
     return <h2 className="markdown-title">{children}</h2>;
   },
@@ -17,10 +45,23 @@ const components: Components = {
   },
 };
 
-export function MarkdownView({ content, label }: { content: string; label: string }) {
+export function MarkdownView({
+  content,
+  label,
+  userTerms = false,
+}: {
+  content: string;
+  label: string;
+  userTerms?: boolean;
+}) {
   return (
     <article className="markdown-view" aria-label={label}>
-      <Markdown components={components}>{content}</Markdown>
+      <Markdown
+        remarkPlugins={userTerms ? [remarkGfm, userTermAliases] : [remarkGfm]}
+        components={components}
+      >
+        {content}
+      </Markdown>
     </article>
   );
 }

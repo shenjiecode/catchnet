@@ -54,14 +54,14 @@ class PiAgentSessionFactory implements AgentSessionFactory {
 
   async create(input: AgentSessionInput): Promise<AgentSession> {
     input.signal?.throwIfAborted();
-    const model = await this.provider.resolveModel(input.role);
+    const model = await this.provider.resolveModel(input.role, input.config);
     const thinking =
       input.thinkingPolicy === 'highest'
         ? selectHighestThinking(model)
         : selectStageThinking(model, input.role, input.config.thinking);
     input.onThinkingResolved?.(thinking);
     input.signal?.throwIfAborted();
-    const runtime = await this.provider.getRuntime();
+    const runtime = await this.provider.getRuntime(input.role, input.config);
     input.signal?.throwIfAborted();
     const settings = SettingsManager.inMemory({
       defaultProvider: model.provider,
@@ -110,15 +110,29 @@ class PiAgentSessionFactory implements AgentSessionFactory {
       noTools: 'builtin',
       customTools: input.customTools.map((tool) => ({
         ...tool,
-        execute: (id, parameters, signal, update, context) => {
+        execute: async (id, parameters, signal, update, context) => {
           input.signal?.throwIfAborted();
-          return tool.execute(
-            id,
-            parameters,
-            input.signal ? AbortSignal.any([input.signal, ...(signal ? [signal] : [])]) : signal,
-            update,
-            context,
-          );
+          const announce = (failed: boolean) => {
+            try {
+              if (!input.signal?.aborted)
+                input.onToolActivity?.({ name: tool.name, label: tool.label, failed });
+            } catch {
+              /* Progress observers cannot change a tool outcome. */
+            }
+          };
+          announce(false);
+          try {
+            return await tool.execute(
+              id,
+              parameters,
+              input.signal ? AbortSignal.any([input.signal, ...(signal ? [signal] : [])]) : signal,
+              update,
+              context,
+            );
+          } catch (error) {
+            announce(true);
+            throw error;
+          }
         },
       })),
     });

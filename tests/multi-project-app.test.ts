@@ -271,7 +271,7 @@ it('uses only new-schema administration routes, scoped Secrets, and the existing
     });
     assert.equal(deploymentSecret.statusCode, 200);
     assert.ok(!deploymentSecret.body.includes('provider-secret'));
-    assert.deepEqual(dependencyEvents, ['start', 'trigger:provider-model']);
+    assert.deepEqual(dependencyEvents, ['start']); // Source saves do not bundle a paid model probe.
     const savedDeployment = (
       await app.inject({ method: 'GET', url: '/api/deployment', headers })
     ).json().configuration;
@@ -471,7 +471,7 @@ it('uses only new-schema administration routes, scoped Secrets, and the existing
       200,
     );
     assert.equal(projectReadinessRows(database.sqlite, 'deployment'), 0);
-    assert.equal(dependencyEvents.at(-1), 'trigger:provider-model');
+    assert.ok(!dependencyEvents.includes('trigger:provider-model'));
     for (const id of [projectId, projectB]) {
       database.sqlite
         .prepare(
@@ -493,7 +493,7 @@ it('uses only new-schema administration routes, scoped Secrets, and the existing
       200,
     );
     assert.equal(projectReadinessRows(database.sqlite, 'deployment'), 0);
-    assert.equal(dependencyEvents.at(-1), 'trigger:provider-model');
+    assert.ok(!dependencyEvents.includes('trigger:provider-model'));
     const activeId = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
     activeRun = {
       projectId,

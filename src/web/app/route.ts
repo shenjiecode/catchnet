@@ -9,6 +9,8 @@ export const globalSettingSections = [
 ] as const;
 
 export const projectSettingSections = [
+  'workspace',
+  'readiness',
   'general',
   'testing',
   'environment',
@@ -79,7 +81,10 @@ export function parseAppPath(input: string): AppRoute {
     if (segments[2] === 'test') return { name: 'project-test', projectId };
     if (segments[2] === 'runs') return { name: 'project-runs', projectId };
     if (segments[2] === 'scenarios') return { name: 'project-scenarios', projectId };
-    if (segments[2] === 'readiness') return { name: 'project-readiness', projectId };
+    if (segments[2] === 'readiness')
+      return { name: 'project-settings', projectId, section: 'readiness' };
+    if (segments[2] === 'settings')
+      return { name: 'project-settings', projectId, section: 'workspace' };
   }
   if (segments[2] === 'runs' && (segments.length === 4 || segments.length === 5)) {
     const runId = resourceId(segments[3]);
@@ -128,9 +133,11 @@ export function appPath(route: Exclude<AppRoute, { name: 'not-found' }>): string
     case 'project-scenario':
       return `${projectPath(route.projectId, 'scenarios')}/${encodedResourceId(route.scenarioId)}`;
     case 'project-readiness':
-      return projectPath(route.projectId, 'readiness');
+      return `${projectPath(route.projectId, 'settings')}/readiness`;
     case 'project-settings':
-      return `${projectPath(route.projectId, 'settings')}/${route.section}`;
+      return route.section === 'workspace'
+        ? projectPath(route.projectId, 'settings')
+        : `${projectPath(route.projectId, 'settings')}/${route.section}`;
   }
 }
 

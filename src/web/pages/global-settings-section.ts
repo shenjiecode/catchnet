@@ -33,13 +33,13 @@ export function withoutModelProviderSource(value: HarnessConfig, sourceId: strin
   const modelProviders = value.modelProviders.filter((source) => source.id !== sourceId);
   const firstSourceId = value.modelProviders[0]?.id || 'default';
   const agents = { ...value.agents };
-  for (const role of ['main', 'runner', 'reviewer'] as const) {
-    const selectedSourceId = value.agents[role].providerSourceId || firstSourceId;
+  for (const role of ['assistant', 'main', 'runner', 'reviewer'] as const) {
+    const selectedSourceId = value.agents[role]?.providerSourceId || firstSourceId;
     if (selectedSourceId !== sourceId) continue;
     agents[role] = {
       providerSourceId: '',
       model: '',
-      thinking: role === 'runner' ? 'off' : 'low',
+      thinking: role === 'assistant' ? 'max' : role === 'runner' ? 'off' : 'low',
     };
   }
   return {

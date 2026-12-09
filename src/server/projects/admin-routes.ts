@@ -46,6 +46,7 @@ export interface ProjectAdminRouteOptions {
   readiness: ProjectReadinessService;
   images: ProjectImageAdminService;
   environmentGeneration?: ReturnType<typeof createEnvironmentGenerationService>;
+  assistantConfigured?: () => boolean;
   environmentValidation?: ReturnType<typeof createEnvironmentValidationService>;
   connectionResources?: ConnectionResourceService;
   allowedOrigin?: string;
@@ -81,6 +82,18 @@ export async function registerProjectAdminRoutes(
     routes.get('/api/projects', async () => ({ projects: options.projects.list() }));
     if (options.environmentGeneration) {
       const generation = options.environmentGeneration;
+      const assertAssistantConfigured = () => {
+        if (options.assistantConfigured && !options.assistantConfigured())
+          throw new AppError('ASSISTANT_NOT_CONFIGURED', '请先配置 AI 服务和助手模型', 409);
+      };
+      const startGeneration = (...args: Parameters<typeof generation.start>) => {
+        assertAssistantConfigured();
+        return generation.start(...args);
+      };
+      const replyGeneration = (...args: Parameters<typeof generation.reply>) => {
+        assertAssistantConfigured();
+        return generation.reply(...args);
+      };
       routes.get<{ Params: { projectId: string } }>(
         '/api/projects/:projectId/environment-generation',
         async (request) => ({
@@ -93,11 +106,26 @@ export async function registerProjectAdminRoutes(
         '/api/projects/:projectId/environment-generation',
         async (request, reply) =>
           reply.status(202).send({
-            task: generation.start(
+            task: startGeneration(
               requireProject(options.projects, request.params.projectId).projectId,
               readRecord(request.body ?? {}),
             ),
           }),
+      );
+      routes.get<{ Params: { projectId: string; id: string } }>(
+        '/api/projects/:projectId/preparation-attachments/:id',
+        async (request, reply) => {
+          const result = generation.attachment(
+            requireProject(options.projects, request.params.projectId).projectId,
+            request.params.id,
+          );
+          return reply
+            .header('cache-control', 'private, no-store')
+            .header('x-content-type-options', 'nosniff')
+            .header('content-security-policy', "default-src 'none'; sandbox")
+            .type(result.metadata.mimeType)
+            .send(result.bytes);
+        },
       );
       routes.get<{ Params: { projectId: string; id: string } }>(
         '/api/projects/:projectId/environment-generation/:id',
@@ -116,6 +144,17 @@ export async function registerProjectAdminRoutes(
             request.params.id,
           ),
         }),
+      );
+      routes.post<{ Params: { projectId: string; id: string } }>(
+        '/api/projects/:projectId/environment-generation/:id/reply',
+        async (request, reply) =>
+          reply.status(202).send({
+            task: replyGeneration(
+              requireProject(options.projects, request.params.projectId).projectId,
+              request.params.id,
+              readRecord(request.body ?? {}),
+            ),
+          }),
       );
       routes.put<{ Params: { projectId: string; id: string } }>(
         '/api/projects/:projectId/environment-generation/:id/apply',
@@ -172,6 +211,7 @@ export async function registerProjectAdminRoutes(
         if (options.environmentGeneration?.isActive(request.params.projectId))
           throw new ConfigurationError('项目正在生成配置，请先停止生成');
         deleteProject(options.database, request.params.projectId);
+        options.environmentGeneration?.forget?.(request.params.projectId);
         return { deleted: true };
       },
     );
@@ -203,60 +243,101 @@ export async function registerProjectAdminRoutes(
       '/api/connection-resources/servers/:id/fingerprint',
       async (request) => {
         const server = connectionResources.executionServerConnection(request.params.id);
-        const fingerprint = await readSshHostFingerprint({
-          host: server.host,
-          port: server.port,
-          username: server.username,
-        });
-        return { fingerprint, confirmed: fingerprint === server.hostFingerprint };
+        const body = request.body === undefined ? {} : readRecord(request.body);
+        if (body.revision !== undefined && body.revision !== server.revision)
+          throw new ConfigurationError('服务器配置已变化，请按最新配置重新验证');
+        try {
+          const fingerprint = await readSshHostFingerprint({
+            host: server.host,
+            port: server.port,
+            username: server.username,
+          });
+          if (server.hostFingerprint && fingerprint !== server.hostFingerprint)
+            connectionResources.recordExecutionServerCheckFailure(
+              server.id,
+              server.revision,
+              'changed',
+            );
+          return {
+            fingerprint,
+            confirmed: fingerprint === server.hostFingerprint,
+            trust: !server.hostFingerprint
+              ? 'new'
+              : fingerprint === server.hostFingerprint
+                ? 'matches'
+                : 'changed',
+            revision: server.revision,
+          };
+        } catch (error) {
+          connectionResources.recordExecutionServerCheckFailure(server.id, server.revision);
+          throw error;
+        }
       },
     );
     routes.put<{ Params: { id: string } }>(
       '/api/connection-resources/servers/:id/fingerprint',
-      async (request) => ({
-        server: connectionResources.confirmExecutionServerFingerprint(
-          request.params.id,
-          readRecord(request.body).fingerprint,
-        ),
-      }),
+      async (request) => {
+        const body = readRecord(request.body);
+        const current = connectionResources.executionServerConnection(request.params.id);
+        if (body.trustOnFirstUse !== undefined && typeof body.trustOnFirstUse !== 'boolean')
+          throw new ConfigurationError('SSH 信任方式无效');
+        if (body.revision !== undefined && body.revision !== current.revision)
+          throw new ConfigurationError('服务器配置已变化，请重新核对指纹');
+        return {
+          server: connectionResources.confirmExecutionServerFingerprint(
+            request.params.id,
+            body.fingerprint,
+            { revision: current.revision, firstUseOnly: body.trustOnFirstUse === true },
+          ),
+        };
+      },
     );
     routes.post<{ Params: { id: string } }>(
       '/api/connection-resources/servers/:id/check',
       async (request) => {
         const server = connectionResources.executionServerConnection(request.params.id);
+        const body = request.body === undefined ? {} : readRecord(request.body);
+        if (body.revision !== undefined && body.revision !== server.revision)
+          throw new ConfigurationError('服务器配置已变化，请重新验证');
         if (!server.hostFingerprint) throw new ConfigurationError('请先核对并确认 SSH 主机指纹');
-        const adapter = await createSshExecutionAdapter({
-          locationId: `server:${server.id}`,
-          host: server.host,
-          port: server.port,
-          username: server.username,
-          password: server.password,
-          privateKey: server.privateKey,
-          passphrase: server.privateKeyPassphrase,
-          pinnedFingerprint: server.hostFingerprint,
-        });
         try {
-          const [docker, compose, platform, disk] = await Promise.all([
-            adapter.execute('docker', ['version', '--format', '{{.Server.Version}}']),
-            adapter.execute('docker', ['compose', 'version', '--short']),
-            adapter.execute('docker', ['info', '--format', '{{.OSType}}/{{.Architecture}}']),
-            adapter.execute('docker', ['system', 'df', '--format', '{{json .}}']),
-          ]);
-          if ([docker, compose, platform, disk].some((result) => result.code !== 0))
-            throw new ConfigurationError('远程 Docker 或 Compose 检查失败');
-          return {
-            server: connectionResources.recordExecutionServerCheck(server.id, {
-              fingerprint: server.hostFingerprint,
-              capabilities: {
-                dockerVersion: docker.stdout.trim(),
-                composeVersion: compose.stdout.trim(),
-                platform: platform.stdout.trim(),
-                disk: disk.stdout.slice(0, 8192),
-              },
-            }),
-          };
-        } finally {
-          await adapter.close();
+          const adapter = await createSshExecutionAdapter({
+            locationId: `server:${server.id}`,
+            host: server.host,
+            port: server.port,
+            username: server.username,
+            password: server.password,
+            privateKey: server.privateKey,
+            passphrase: server.privateKeyPassphrase,
+            pinnedFingerprint: server.hostFingerprint,
+          });
+          try {
+            const [docker, compose, platform, disk] = await Promise.all([
+              adapter.execute('docker', ['version', '--format', '{{.Server.Version}}']),
+              adapter.execute('docker', ['compose', 'version', '--short']),
+              adapter.execute('docker', ['info', '--format', '{{.OSType}}/{{.Architecture}}']),
+              adapter.execute('docker', ['system', 'df', '--format', '{{json .}}']),
+            ]);
+            if ([docker, compose, platform, disk].some((result) => result.code !== 0))
+              throw new ConfigurationError('远程 Docker 或 Compose 检查失败');
+            return {
+              server: connectionResources.recordExecutionServerCheck(server.id, {
+                revision: server.revision,
+                fingerprint: server.hostFingerprint,
+                capabilities: {
+                  dockerVersion: docker.stdout.trim(),
+                  composeVersion: compose.stdout.trim(),
+                  platform: platform.stdout.trim(),
+                  disk: disk.stdout.slice(0, 8192),
+                },
+              }),
+            };
+          } finally {
+            await adapter.close();
+          }
+        } catch (error) {
+          connectionResources.recordExecutionServerCheckFailure(server.id, server.revision);
+          throw error;
         }
       },
     );

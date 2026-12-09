@@ -349,6 +349,9 @@ export class SourceCursors {
     return token;
   }
 }
+/** Shared source safety policy for Run planning and project assistants. */
+export const SENSITIVE_SOURCE_PATH =
+  /(^|\/)(?:\.env(?:\.|$)|.*(?:secret|credential|password|token|private[-_]?key|key\.txt).*)/i;
 export class SourceInputError extends Error {}
 export function assertSourcePath(value: string): string {
   if (

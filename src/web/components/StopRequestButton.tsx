@@ -80,7 +80,7 @@ export function StopRequestButton({
           danger
           error={error}
           title={queued ? '确认取消排队' : '确认停止本次测试'}
-          message={`项目 ${projectId}，请求 #${queueId}${runId ? `，Run ${runId}` : '，尚未创建 Run'}。只停止本请求，保留已有操作和证据；本项目后续队列仍可能继续，其他项目不受影响。`}
+          message={`项目 ${projectId}，请求 #${queueId}${runId ? `，测试记录 ${runId}` : '，尚未创建测试记录'}。只停止本请求，保留已有操作和证据；本项目后续队列仍可能继续，其他项目不受影响。`}
           confirmLabel={pending ? '正在提交…' : '确认停止'}
           onConfirm={() => void stop()}
           onClose={() => {

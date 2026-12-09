@@ -39,7 +39,7 @@ export function ProjectOnboardingPage({
   useEffect(() => {
     if (!legacyProjectId) return;
     navigation.navigate(
-      { name: 'project-settings', projectId: legacyProjectId, section: 'general' },
+      { name: 'project-settings', projectId: legacyProjectId, section: 'workspace' },
       { replace: true },
     );
   }, [legacyProjectId, navigation]);
@@ -72,7 +72,7 @@ export function ProjectOnboardingPage({
       await onProjectsChanged();
       notify.success('项目已连接');
       navigation.navigate(
-        { name: 'project-settings', projectId: response.project.projectId, section: 'testing' },
+        { name: 'project-settings', projectId: response.project.projectId, section: 'workspace' },
         { replace: true },
       );
     } catch (cause) {

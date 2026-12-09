@@ -33,7 +33,7 @@ const SECRET_FIELDS: Record<SecretKey, { key: SecretKey; label: string }> = {
   testPassword: { key: 'testPassword', label: '测试环境密码' },
   testDataCleanupToken: {
     key: 'testDataCleanupToken',
-    label: '按 Run 清理专用 Token（需配置部署清理地址）',
+    label: '测试数据清理密钥（需配置清理地址）',
   },
 };
 
@@ -619,7 +619,7 @@ function AgentModelsSection({
       <div className="agent-grid">
         <AgentModelCard
           role="main"
-          label="Main"
+          label="测试组长"
           purpose="规划与最终汇总"
           agent={agents.main}
           models={models}
@@ -627,7 +627,7 @@ function AgentModelsSection({
         />
         <AgentModelCard
           role="runner"
-          label="Runner"
+          label="测试工程师"
           purpose="执行场景与收集证据"
           agent={agents.runner}
           models={models}
@@ -635,7 +635,7 @@ function AgentModelsSection({
         />
         <AgentModelCard
           role="reviewer"
-          label="Reviewer"
+          label="质量审核员"
           purpose="独立审核与截图判断"
           requiresVision
           agent={agents.reviewer}

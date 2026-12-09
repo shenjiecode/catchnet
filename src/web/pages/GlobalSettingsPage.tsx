@@ -7,6 +7,7 @@ import type {
   SecretMetadata,
   ThinkingLevel,
 } from '../../shared/types';
+import { AGENT_ROLE_LABELS } from '../../shared/assistant-fields';
 import { requestJson, toUserMessage } from '../api';
 import { AppLink, useNavigationBlocker } from '../app/navigation';
 import type { GlobalSettingSection } from '../app/route';
@@ -24,6 +25,7 @@ import {
 } from '../components/FormControls';
 import { PageHeading } from '../components/PageHeading';
 import { StatusLabel } from '../components/ui';
+import { useSourceCatalogs } from '../components/useSourceCatalogs';
 import {
   globalSettingSectionPatch,
   globalSettingSectionValue,
@@ -133,6 +135,7 @@ function DeploymentSettingsPage({
     event.preventDefault();
     if (!configuration || locked) return;
     setBusy('save');
+    let configurationSaved = false;
     try {
       const preparedConfiguration =
         section === 'object-storage' ? normalizeOssConfiguration(configuration) : configuration;
@@ -140,6 +143,7 @@ function DeploymentSettingsPage({
         method: 'PUT',
         body: JSON.stringify(globalSettingSectionPatch(section, preparedConfiguration)),
       });
+      configurationSaved = true;
       setDraft(response.configuration);
       if (section === 'models') {
         for (const [sourceId, apiKey] of Object.entries(providerSecretDraft)) {
@@ -148,13 +152,21 @@ function DeploymentSettingsPage({
             method: 'PUT',
             body: JSON.stringify({ value: apiKey }),
           });
+          setProviderSecretDraft((current) => ({ ...current, [sourceId]: '' }));
         }
         setProviderSecretDraft({});
       }
       resource.reload();
       notify.success('配置已保存');
+      window.dispatchEvent(
+        new CustomEvent('catchnet:configuration-changed', { detail: { kind: 'global' } }),
+      );
     } catch (cause) {
-      notify.error(toUserMessage(cause, '全局设置保存失败'));
+      notify.error(
+        configurationSaved
+          ? `设置已保存，但部分凭据未保存，未完成的输入仍保留：${toUserMessage(cause, '请重试')}`
+          : toUserMessage(cause, '全局设置保存失败'),
+      );
     } finally {
       setBusy('');
     }
@@ -202,31 +214,82 @@ function DeploymentSettingsPage({
     }
   }
 
-  async function verifyProviderSource(sourceId: string) {
+  function mergeSourceResult(next: HarnessConfig, sourceId: string) {
+    const pending = configuration!;
+    setDraft({
+      ...next,
+      agents: pending.agents,
+      modelProviders: pending.modelProviders.map((item) =>
+        item.id === sourceId
+          ? (next.modelProviders.find((updated) => updated.id === sourceId) ?? item)
+          : item,
+      ),
+    });
+  }
+  async function saveProviderSource(sourceId: string) {
     if (!configuration || locked) return;
-    setBusy(`verify:${sourceId}`);
+    const selected = configuration.modelProviders.find((item) => item.id === sourceId);
+    if (!selected) return;
+    setBusy(`source:${sourceId}`);
+    let saved = false;
     try {
-      await requestJson('/api/deployment', {
+      const persisted = source?.modelProviders ?? [];
+      const providers = persisted.some((item) => item.id === sourceId)
+        ? persisted.map((item) => (item.id === sourceId ? selected : item))
+        : [...persisted, selected];
+      let response = await requestJson<{ configuration: HarnessConfig }>('/api/deployment', {
         method: 'PUT',
-        body: JSON.stringify(globalSettingSectionPatch('models', configuration)),
+        body: JSON.stringify({ modelProviders: providers }),
       });
+      saved = true;
+      mergeSourceResult(response.configuration, sourceId);
       const apiKey = providerSecretDraft[sourceId];
       if (apiKey) {
-        await requestJson(`/api/provider/sources/${encodeURIComponent(sourceId)}/secret`, {
-          method: 'PUT',
-          body: JSON.stringify({ value: apiKey }),
-        });
+        response = await requestJson<{ configuration: HarnessConfig }>(
+          `/api/provider/sources/${encodeURIComponent(sourceId)}/secret`,
+          { method: 'PUT', body: JSON.stringify({ value: apiKey }) },
+        );
         setProviderSecretDraft((current) => ({ ...current, [sourceId]: '' }));
+        mergeSourceResult(response.configuration, sourceId);
       }
+      resource.reload();
+      window.dispatchEvent(
+        new CustomEvent('catchnet:configuration-changed', { detail: { kind: 'global' } }),
+      );
+      notify.success('模型服务已保存，正在读取内置候选目录；没有调用模型或验证账号');
+    } catch (cause) {
+      notify.error(
+        `${saved ? '服务已保存，但凭据未完成保存；未保存输入仍保留。' : ''}${toUserMessage(cause, '模型服务保存失败')}`,
+      );
+    } finally {
+      setBusy('');
+    }
+  }
+  async function verifyProviderSource(sourceId: string, modelId: string) {
+    if (!configuration || locked || !modelId || providerSecretDraft[sourceId]) return;
+    if (
+      !(await confirm({
+        title: `验证“${modelId}”？`,
+        message:
+          '仅向所选模型发起一次连接探测，最多 15 秒、不自动重试，可能产生费用。不保存尚未确认的角色模型，也不启动测试。',
+        confirmLabel: '验证所选模型',
+      }))
+    )
+      return;
+    setBusy(`verify:${sourceId}`);
+    try {
       const response = await requestJson<{ configuration: HarnessConfig }>(
         `/api/provider/sources/${encodeURIComponent(sourceId)}/verify`,
-        { method: 'POST' },
+        { method: 'POST', body: JSON.stringify({ modelId }) },
       );
-      setDraft(response.configuration);
+      mergeSourceResult(response.configuration, sourceId);
       resource.reload();
-      notify.success('模型来源验证通过，模型目录已更新');
+      notify.success('所选模型连接验证通过；不代表目录内其他模型均已验证');
+      window.dispatchEvent(
+        new CustomEvent('catchnet:configuration-changed', { detail: { kind: 'global' } }),
+      );
     } catch (cause) {
-      notify.error(toUserMessage(cause, '模型来源验证失败'));
+      notify.error(toUserMessage(cause, '所选模型连接验证失败'));
     } finally {
       setBusy('');
     }
@@ -324,7 +387,10 @@ function DeploymentSettingsPage({
                   onProviderSecretValue={(sourceId, value) =>
                     setProviderSecretDraft((current) => ({ ...current, [sourceId]: value }))
                   }
-                  onVerifyProviderSource={(sourceId) => void verifyProviderSource(sourceId)}
+                  onSaveProviderSource={(sourceId) => void saveProviderSource(sourceId)}
+                  onVerifyProviderSource={(sourceId, modelId) =>
+                    void verifyProviderSource(sourceId, modelId)
+                  }
                   onRemoveProviderSource={(sourceId, sourceLabel) =>
                     void removeProviderSource(sourceId, sourceLabel)
                   }
@@ -383,6 +449,7 @@ function ModelSettings({
   providerSecretMetadata,
   onChange,
   onProviderSecretValue,
+  onSaveProviderSource,
   onVerifyProviderSource,
   onRemoveProviderSource,
 }: {
@@ -393,11 +460,14 @@ function ModelSettings({
   providerSecretMetadata: Record<string, SecretMetadata>;
   onChange: (value: HarnessConfig) => void;
   onProviderSecretValue: (sourceId: string, value: string) => void;
-  onVerifyProviderSource: (sourceId: string) => void;
+  onSaveProviderSource: (sourceId: string) => void;
+  onVerifyProviderSource: (sourceId: string, modelId: string) => void;
   onRemoveProviderSource: (sourceId: string, sourceLabel: string) => void;
 }) {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [providerError, setProviderError] = useState('');
+  const [probeModels, setProbeModels] = useState<Record<string, string>>({});
+  const [editingKeys, setEditingKeys] = useState<Record<string, boolean>>({});
   const set = (patch: Partial<HarnessConfig>) => onChange({ ...value, ...patch });
   const sources =
     value.modelProviders ??
@@ -432,10 +502,21 @@ function ModelSettings({
     label: item.name,
     detail: item.id === item.name ? undefined : item.id,
   }));
-  const verifiedModels = sources.flatMap((source) =>
-    source.verifiedAt
-      ? source.models.map((model) => ({ source, model, value: modelValue(source.id, model.id) }))
-      : [],
+  const catalogs = useSourceCatalogs(
+    sources.filter((item) => providerSecretMetadata[item.id]?.configured),
+  );
+  const modelsForSource = (source: ModelProviderSource) =>
+    providerSecretMetadata[source.id]?.configured === false
+      ? []
+      : catalogs.forSource(source)?.models.length
+        ? catalogs.forSource(source)!.models
+        : source.models;
+  const catalogModels = sources.flatMap((source) =>
+    modelsForSource(source).map((model) => ({
+      source,
+      model,
+      value: modelValue(source.id, model.id),
+    })),
   );
 
   function updateSource(sourceId: string, patch: Partial<ModelProviderSource>) {
@@ -475,11 +556,11 @@ function ModelSettings({
     });
   }
 
-  const roleNames = {
-    main: '测试组长',
-    runner: '测试工程师',
-    reviewer: '质量审核员',
-  } as const;
+  const agents = {
+    ...value.agents,
+    assistant: value.agents.assistant ?? { model: '', thinking: 'max' as const },
+  };
+  const roleNames = AGENT_ROLE_LABELS;
 
   return (
     <div className="model-settings-sections">
@@ -568,17 +649,42 @@ function ModelSettings({
                     </div>
                   </div>
                 )}
+                {metadata?.configured && (
+                  <button
+                    type="button"
+                    className="button button-link button-compact"
+                    disabled={disabled}
+                    onClick={() => setEditingKeys((current) => ({ ...current, [source.id]: true }))}
+                  >
+                    更换服务凭据
+                  </button>
+                )}
+                {metadata?.configured && editingKeys[source.id] && (
+                  <Field label="新 API Key">
+                    <input
+                      aria-label={`${sourceLabel} 新 API Key`}
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={disabled}
+                      value={providerSecretDraft[source.id] ?? ''}
+                      onChange={(event) => onProviderSecretValue(source.id, event.target.value)}
+                    />
+                  </Field>
+                )}
+                {catalogs.forSource(source)?.error && !source.models.length && (
+                  <p role="status" className="notice notice-warning">
+                    {catalogs.forSource(source)?.error}
+                  </p>
+                )}
                 <div className="provider-source-actions">
-                  {!source.verifiedAt && (
-                    <button
-                      className="button button-secondary button-compact"
-                      type="button"
-                      disabled={disabled || !source.provider || sourceBusy}
-                      onClick={() => onVerifyProviderSource(source.id)}
-                    >
-                      {sourceBusy ? '验证中…' : '验证并读取模型'}
-                    </button>
-                  )}
+                  <button
+                    className="button button-secondary button-compact"
+                    type="button"
+                    disabled={disabled || !source.provider || sourceBusy}
+                    onClick={() => onSaveProviderSource(source.id)}
+                  >
+                    {sourceBusy ? '处理中…' : '保存服务并读取候选模型'}
+                  </button>
                   <button
                     className="button button-ghost button-compact"
                     type="button"
@@ -588,6 +694,40 @@ function ModelSettings({
                     删除来源
                   </button>
                 </div>
+                {modelsForSource(source).length > 0 && (
+                  <div className="provider-source-probe">
+                    <Field label="要验证哪个模型">
+                      <ComboBox
+                        ariaLabel={`${sourceLabel} 验证模型`}
+                        value={probeModels[source.id] ?? ''}
+                        allowCustom={false}
+                        disabled={disabled}
+                        options={modelsForSource(source).map((model) => ({
+                          value: model.id,
+                          label: model.name,
+                        }))}
+                        onChange={(modelId) =>
+                          setProbeModels((current) => ({ ...current, [source.id]: modelId }))
+                        }
+                      />
+                    </Field>
+                    <button
+                      className="button button-secondary button-compact"
+                      type="button"
+                      disabled={
+                        disabled ||
+                        !probeModels[source.id] ||
+                        Boolean(providerSecretDraft[source.id])
+                      }
+                      onClick={() => onVerifyProviderSource(source.id, probeModels[source.id])}
+                    >
+                      验证所选模型
+                    </button>
+                    <p className="muted">
+                      目录来自内置模型资料，不代表账号已开通；验证会外联并可能产生费用。
+                    </p>
+                  </div>
+                )}
               </article>
             );
           })}
@@ -604,10 +744,10 @@ function ModelSettings({
           <h2 id="agent-settings-title">角色配置</h2>
         </div>
         <div className="agent-config-grid">
-          {(['main', 'runner', 'reviewer'] as const).map((role) => {
+          {(['assistant', 'main', 'runner', 'reviewer'] as const).map((role) => {
             const sourceId = effectiveSourceId(value, role);
-            const selected = verifiedModels.find(
-              (item) => item.source.id === sourceId && item.model.id === value.agents[role].model,
+            const selected = catalogModels.find(
+              (item) => item.source.id === sourceId && item.model.id === agents[role].model,
             );
             const reviewerWarning =
               role === 'reviewer' && value.agents.reviewer.model.trim()
@@ -619,8 +759,8 @@ function ModelSettings({
                 : undefined;
             const thinkingLevels = selected?.model.thinkingLevels.length
               ? selected.model.thinkingLevels
-              : [value.agents[role].thinking];
-            const modelOptions = verifiedModels
+              : [agents[role].thinking];
+            const modelOptions = catalogModels
               .filter(
                 (item) =>
                   role !== 'reviewer' ||
@@ -651,13 +791,13 @@ function ModelSettings({
                   <ComboBox
                     ariaLabel={`${roleNames[role]}模型`}
                     disabled={disabled || modelOptions.length === 0}
-                    value={modelValue(sourceId, value.agents[role].model)}
-                    displayValue={selected?.model.name ?? value.agents[role].model}
+                    value={modelValue(sourceId, agents[role].model)}
+                    displayValue={selected?.model.name ?? agents[role].model}
                     allowCustom={false}
                     options={modelOptions}
                     onChange={(next) => {
                       const parsed = parseModelValue(next);
-                      const item = verifiedModels.find(
+                      const item = catalogModels.find(
                         (candidate) =>
                           candidate.source.id === parsed.sourceId &&
                           candidate.model.id === parsed.modelId,
@@ -666,9 +806,13 @@ function ModelSettings({
                       const thinking = item.model.thinkingLevels.length
                         ? relativeThinkingLevel(
                             item.model.thinkingLevels,
-                            role === 'runner' ? 0 : 1,
+                            role === 'assistant'
+                              ? item.model.thinkingLevels.length - 1
+                              : role === 'runner'
+                                ? 0
+                                : 1,
                           )
-                        : value.agents[role].thinking;
+                        : agents[role].thinking;
                       set({
                         agents: {
                           ...value.agents,
@@ -692,8 +836,8 @@ function ModelSettings({
                     ariaLabel={`${roleNames[role]}思考等级`}
                     disabled={disabled || !selected}
                     value={
-                      thinkingLevels.includes(value.agents[role].thinking)
-                        ? value.agents[role].thinking
+                      thinkingLevels.includes(agents[role].thinking)
+                        ? agents[role].thinking
                         : thinkingLevels[
                             role === 'runner' ? 0 : Math.min(1, thinkingLevels.length - 1)
                           ]
@@ -704,7 +848,7 @@ function ModelSettings({
                         agents: {
                           ...value.agents,
                           [role]: {
-                            ...value.agents[role],
+                            ...agents[role],
                             providerSourceId: sourceId,
                             thinking: thinking as ThinkingLevel,
                           },
@@ -717,9 +861,9 @@ function ModelSettings({
             );
           })}
         </div>
-        {verifiedModels.length === 0 && (
+        {catalogModels.length === 0 && (
           <p className="catalog-state" role="status">
-            验证模型来源后即可为角色选择模型。
+            保存服务与凭据后即可读取内置候选模型；先选择模型，再明确验证连接。
           </p>
         )}
       </section>
@@ -738,8 +882,11 @@ function parseModelValue(value: string): { sourceId: string; modelId: string } {
     : { sourceId: value.slice(0, split), modelId: value.slice(split + 2) };
 }
 
-function effectiveSourceId(value: HarnessConfig, role: 'main' | 'runner' | 'reviewer'): string {
-  return value.agents[role].providerSourceId || value.modelProviders?.[0]?.id || 'default';
+function effectiveSourceId(
+  value: HarnessConfig,
+  role: 'assistant' | 'main' | 'runner' | 'reviewer',
+): string {
+  return value.agents[role]?.providerSourceId || '';
 }
 
 function providerSourceLabel(source: ModelProviderSource, providers: ProviderInfo[]): string {
@@ -768,6 +915,7 @@ function GlobalSection({
   onSaveSecret,
   onClearSecret,
   onProviderSecretValue,
+  onSaveProviderSource,
   onVerifyProviderSource,
   onRemoveProviderSource,
 }: {
@@ -784,7 +932,8 @@ function GlobalSection({
   onSaveSecret: (key: DeploymentSecret) => void;
   onClearSecret: (key: DeploymentSecret) => void;
   onProviderSecretValue: (sourceId: string, value: string) => void;
-  onVerifyProviderSource: (sourceId: string) => void;
+  onSaveProviderSource: (sourceId: string) => void;
+  onVerifyProviderSource: (sourceId: string, modelId: string) => void;
   onRemoveProviderSource: (sourceId: string, sourceLabel: string) => void;
 }) {
   const set = (patch: Partial<HarnessConfig>) => onChange({ ...value, ...patch });
@@ -798,6 +947,7 @@ function GlobalSection({
         providerSecretMetadata={providerSecretMetadata}
         onChange={onChange}
         onProviderSecretValue={onProviderSecretValue}
+        onSaveProviderSource={onSaveProviderSource}
         onVerifyProviderSource={onVerifyProviderSource}
         onRemoveProviderSource={onRemoveProviderSource}
       />
@@ -834,7 +984,10 @@ function GlobalSection({
   if (section === 'object-storage')
     return (
       <>
-        <SectionTitle title="对象存储" />
+        <SectionTitle title="对象存储（可选）" />
+        <p className="field-help">
+          未完整配置时使用本机存证；完整配置后用于新测试的云端存证，云端故障不会静默回退。
+        </p>
         <SettingsSubsection title="连接信息" />
         <div className="form-grid">
           <Field
@@ -972,7 +1125,10 @@ function GlobalSection({
         <Fact label="受控仓库目录" value={value.local.repoDir} />
         <Fact label="报告目录" value={value.local.reportDir} />
       </dl>
-      <Field label="保留天数">
+      <Field
+        label="保留天数"
+        hint="本机证据随本地运行资料按此期限清理，清理后仍保留已归档报告与测试结论。"
+      >
         <NumberInput
           ariaLabel="保留天数"
           min={1}

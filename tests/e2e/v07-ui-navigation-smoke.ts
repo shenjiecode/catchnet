@@ -56,6 +56,7 @@ try {
   await page.route('**/api/**', (route) => {
     const pathname = new URL(route.request().url()).pathname;
     if (pathname === '/api/mode') return route.fulfill({ json: { mode: 'multi-project' } });
+    if (pathname === '/api/assistant/status') return route.fulfill({ json: { configured: true } });
     if (pathname === '/api/auth/status') {
       return route.fulfill({ json: { configured: true, authenticated } });
     }
@@ -111,7 +112,7 @@ try {
 
   await page.getByRole('link', { name: '项目设置', exact: true }).click({ modifiers: ['Alt'] });
   try {
-    await page.waitForURL(`${origin}/projects/${project.projectId}/settings/general`, {
+    await page.waitForURL(`${origin}/projects/${project.projectId}/settings`, {
       timeout: 5000,
     });
   } catch (error) {
@@ -119,8 +120,8 @@ try {
     throw error;
   }
   await page.getByRole('heading', { level: 1, name: '项目设置', exact: true }).waitFor();
-  await page.getByRole('link', { name: '配置文件', exact: true }).click({ modifiers: ['Alt'] });
-  await page.waitForURL(`${origin}/projects/${project.projectId}/settings/files`);
+  assert.equal(await page.getByRole('navigation', { name: '项目设置分组' }).count(), 0);
+  assert.equal(await page.getByRole('link', { name: '运行准备', exact: true }).count(), 0);
   await page.getByRole('link', { name: '总览', exact: true }).click({ modifiers: ['Alt'] });
   await page.waitForURL(`${origin}/workspace`);
   await page.getByRole('heading', { level: 1, name: '总览', exact: true }).waitFor();
@@ -164,7 +165,7 @@ try {
     [`${projectRoot}/runs/synthetic-run/technical`, '测试 synthetic-run'],
     [`${projectRoot}/scenarios`, '场景'],
     [`${projectRoot}/scenarios/synthetic-scenario`, 'synthetic-scenario'],
-    [`${projectRoot}/readiness`, '运行准备'],
+    [`${projectRoot}/readiness`, '项目设置'],
     ...['general', 'testing', 'environment', 'execution', 'automation', 'credentials'].map(
       (section) => [`${projectRoot}/settings/${section}`, '项目设置'] as [string, string],
     ),
@@ -179,19 +180,10 @@ try {
     await page.setViewportSize({ width, height: 1244 });
     await page.goto(`${origin}${projectRoot}/settings/general`);
     await page.getByRole('heading', { level: 1, name: '项目设置', exact: true }).waitFor();
-    await page.getByRole('link', { name: '测试规则', exact: true }).click();
-    await page.waitForURL(`${origin}${projectRoot}/settings/testing`);
-    await page.getByRole('link', { name: '基本资料', exact: true }).click();
-    await page.waitForURL(`${origin}${projectRoot}/settings/general`);
-    const layout = await page.evaluate(() => ({
-      height: document.documentElement.clientHeight,
-      scrollHeight: document.documentElement.scrollHeight,
-      scrollY: window.scrollY,
-    }));
-    assert.equal(layout.scrollY, 0, `Menu navigation must stay at the top at ${width}px`);
-    assert.ok(
-      layout.scrollHeight <= layout.height + 1,
-      `Short pages must not have empty vertical overflow at ${width}px: ${JSON.stringify(layout)}`,
+    assert.equal(await page.getByRole('navigation', { name: '项目设置分组' }).count(), 0);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      true,
     );
   }
   await page.setViewportSize({ width: 768, height: 900 });

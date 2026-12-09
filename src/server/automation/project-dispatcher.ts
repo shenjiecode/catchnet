@@ -58,6 +58,7 @@ export function createProjectAutomationDispatcher(options: {
   repoRoot: string;
   reportRoot: string;
   storageRoot: string;
+  evidenceOrigin?: string;
   logger?: Logger;
   maxConcurrentProjects?: number;
   createServices?: (task: ProjectTaskRuntime) => ProjectDispatchServices;
@@ -74,6 +75,7 @@ export function createProjectAutomationDispatcher(options: {
         repoRoot: options.repoRoot,
         reportRoot: options.reportRoot,
         storageRoot: options.storageRoot,
+        evidenceOrigin: options.evidenceOrigin,
         logger: options.logger,
       }));
   const queueFor = (projectId: string) =>

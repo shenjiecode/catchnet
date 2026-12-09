@@ -524,10 +524,35 @@ describe('Phase 3 agent run', () => {
     assert.deepEqual(
       context.sessions.inputs.map((input) => input.roleInstructionVersions.map((item) => item.id)),
       [
-        ['common', 'main-planning', 'code-understanding'],
-        ['common', 'runner-execution'],
-        ['common', 'reviewer-audit'],
-        ['common', 'main-finalization'],
+        [
+          'common',
+          'main-planning',
+          'code-understanding',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
+        [
+          'common',
+          'runner-execution',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
+        [
+          'common',
+          'reviewer-audit',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
+        [
+          'common',
+          'main-finalization',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
       ],
     );
     assert.deepEqual(

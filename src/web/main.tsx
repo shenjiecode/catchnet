@@ -10,6 +10,8 @@ import './styles.css';
 import './tokens.css';
 import './components.css';
 import './pages.css';
+import './assistant.css';
+import './communication.css';
 
 const root = createRoot(document.getElementById('root')!);
 const render = (content: ReactNode) =>

@@ -36,7 +36,7 @@ const READINESS_CHECKS = [
 const SYSTEM_CHECKS = {
   provider: ['provider-model', '模型 Provider', 'models'],
   browser: ['playwright-mcp', '浏览器运行环境', 'browser'],
-  oss: ['oss', '对象存储', 'object-storage'],
+  oss: ['oss', '云端存证（可选）', 'object-storage'],
 } as const;
 
 export interface ProjectConsoleService {
@@ -89,7 +89,7 @@ export function createProjectConsoleService(input: {
         if (item.runId) {
           try {
             run = await input.dispatcher.getActiveRun(project.projectId, item.runId);
-            if (!run) throw new Error('active Run unavailable');
+            if (!run) throw new Error('当前测试记录暂不可用');
           } catch {
             partialErrors.push({
               projectId: project.projectId,

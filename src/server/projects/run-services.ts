@@ -11,7 +11,7 @@ import { createHttpTestDataCleanupAdapter } from '../runs/http-test-data-cleanup
 import { createTestDataManager } from '../runs/test-data.js';
 import { createProjectRunWorkspaceStore } from '../runs/workspace.js';
 import { createProjectRuntimeSecretStore } from './runtime-access.js';
-import { createProjectOssAdapter } from '../storage/oss.js';
+import { createProjectEvidenceAdapter } from '../storage/local-evidence.js';
 import type { ScopedSecretStore } from '../security/scoped-secret-store.js';
 import { createProjectRunCommandSessionFactory } from './command-session.js';
 import { createLocationImageStateStore } from './execution-image-cache.js';
@@ -32,6 +32,7 @@ export function createProjectRunServices(options: {
   repoRoot: string;
   reportRoot: string;
   storageRoot: string;
+  evidenceOrigin?: string;
   logger?: Logger;
 }) {
   const { database, task, secrets, repoRoot, reportRoot, storageRoot } = options;
@@ -48,7 +49,14 @@ export function createProjectRunServices(options: {
   const runStore = createProjectRunStore(database, projectId);
   const recoveryStore = createProjectRunRecoveryStore(database, projectId);
   const workspaceStore = createProjectRunWorkspaceStore(database, reportRoot, projectId);
-  const oss = createProjectOssAdapter(database, projectId, task.configuration, secrets);
+  const oss = createProjectEvidenceAdapter(
+    database,
+    projectId,
+    task.configuration,
+    secrets,
+    reportRoot,
+    options.evidenceOrigin,
+  );
   const archiver = createRunArchiver({
     database,
     workspaceStore,

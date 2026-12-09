@@ -14,6 +14,10 @@ import type { RunCapabilities } from './capabilities.js';
 
 export type AgentRole = 'main-a' | 'runner' | 'reviewer' | 'main-b';
 
+/** Assistant roles are NOT Run roles; normal Run enumeration remains unchanged. */
+export type SessionRole = AgentRole | 'assistant-global' | 'assistant-project';
+export type AssistantSessionKind = 'assistant-global' | 'assistant-project';
+
 export type AgentSessionKind =
   'main-planning' | 'runner-execution' | 'reviewer-audit' | 'main-finalization';
 
@@ -70,8 +74,10 @@ export interface AgentSessionInput {
   signal?: AbortSignal;
   thinkingPolicy?: 'highest';
   onThinkingResolved?: (level: import('../../shared/types.js').ThinkingLevel) => void;
-  role: AgentRole;
-  sessionKind: AgentSessionKind;
+  /** Safe tool metadata only; never arguments, model text or hidden reasoning. */
+  onToolActivity?: (event: { name: string; label: string; failed: boolean }) => void;
+  role: SessionRole;
+  sessionKind: AgentSessionKind | AssistantSessionKind;
   config: AgentConfig;
   cwd: string;
   toolNames: string[];

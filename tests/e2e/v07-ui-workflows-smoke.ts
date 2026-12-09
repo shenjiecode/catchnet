@@ -122,8 +122,50 @@ const environmentDraft = {
   },
 };
 let generationNeedsInput = false;
+let structuredQuestions = false;
+let failInlineConfiguration = false;
+let expectedReplyCount = 4;
+let rejectReplyOnce = false;
+const syntheticQuestions = [
+  {
+    id: 'single',
+    kind: 'single',
+    prompt: '选择主测试身份',
+    reason: '合成提问演示',
+    options: ['管理员', '访客'],
+    recommendation: '访客覆盖公开入口',
+  },
+  {
+    id: 'multi',
+    kind: 'multiple',
+    prompt: '本轮测试范围',
+    reason: '确认业务优先级',
+    options: ['登录', '订单', '权限'],
+  },
+  { id: 'text', kind: 'text', prompt: '补充业务限制', reason: '代码中无法得知' },
+  { id: 'confirm', kind: 'confirm', prompt: '允许使用合成数据？', reason: '只确认方案，不执行' },
+  {
+    id: 'action',
+    kind: 'action',
+    prompt: '检查配置文件',
+    reason: '通过受控组件提供',
+    action: 'files',
+  },
+];
 let holdGeneration = false;
+let failGenerationPoll = false;
+let failGenerationStop = false;
 let generationTask: Record<string, unknown> | null = null;
+const attachmentContents = new Map<string, { data: Buffer; mimeType: string }>();
+function mockPreparationAttachments(files: Array<{ name: string; data: string }> = []) {
+  return files.map((file) => {
+    const id = `fixture-attachment-${attachmentContents.size + 1}`;
+    const data = Buffer.from(file.data, 'base64');
+    const mimeType = file.name.endsWith('.png') ? 'image/png' : 'text/plain';
+    attachmentContents.set(id, { data, mimeType });
+    return { id, name: file.name, mimeType, byteSize: data.length };
+  });
+}
 let validationTask: Record<string, unknown> | null = null;
 let validationShouldFail = true;
 const managedFiles: Array<{
@@ -265,6 +307,19 @@ const origin = `http://127.0.0.1:${address.port}`;
 const browser = await chromium.launch({ headless: true, ignoreDefaultArgs: ['--hide-scrollbars'] });
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const closeConfig = async () => {
+    const close = page
+      .locator('.content-dialog[open]')
+      .getByRole('button', { name: '关闭', exact: true });
+    if (await close.isVisible()) await close.click();
+  };
+  const openConfig = async (label: string) => {
+    await closeConfig();
+    if (!(await page.getByRole('button', { name: '高级配置', exact: true }).isVisible()))
+      await page.getByRole('link', { name: '项目设置', exact: true }).click();
+    await page.getByRole('button', { name: '高级配置', exact: true }).click();
+    await page.getByRole('button', { name: '查看 / 修改' + label, exact: true }).click();
+  };
   const saveConfiguration = async (name: string) => {
     await Promise.all([
       page.waitForResponse(
@@ -287,6 +342,7 @@ try {
     apiRequests.push(`${method} ${pathname}`);
     if (method !== 'GET') writes.push(`${method} ${pathname}`);
     if (pathname === '/api/mode') return route.fulfill({ json: { mode: 'multi-project' } });
+    if (pathname === '/api/assistant/status') return route.fulfill({ json: { configured: true } });
     if (pathname === '/api/auth/status') {
       return route.fulfill({ json: { configured: true, authenticated: true } });
     }
@@ -883,16 +939,42 @@ try {
     if (suffix === '/runs/current' && method === 'GET') {
       return route.fulfill({ json: { run: null } });
     }
+    if (suffix.startsWith('/preparation-attachments/') && method === 'GET') {
+      const item = attachmentContents.get(suffix.split('/').at(-1)!);
+      return item
+        ? route.fulfill({ body: item.data, contentType: item.mimeType })
+        : route.fulfill({ status: 404, json: {} });
+    }
     if (suffix === '/environment-generation' && method === 'GET')
       return route.fulfill({ json: { task: generationTask } });
     if (suffix === '/environment-generation' && method === 'POST') {
+      const body = request.postDataJSON();
+      const attachments = mockPreparationAttachments(body.attachments);
+      const failedTurn =
+        generationTask?.status === 'failed'
+          ? [
+              {
+                taskId: generationTask.id,
+                at: generationTask.startedAt,
+                requirements: generationTask.requirements,
+                summary: generationTask.error,
+                summaryRole: 'system',
+                questions: [],
+                answers: [],
+              },
+            ]
+          : [];
       generationTask = {
+        conversation: failedTurn,
+        requirements: body.requirements,
+        attachments,
         id: 'fixture-generation',
         status: 'running',
         startedAt: new Date().toISOString(),
         model: 'synthetic-main-model',
         thinking: 'high',
         activity: '已读取 package.json，等待模型下一步',
+        progressStage: 'understanding',
         filesRead: 1,
         definitionAttempts: 0,
         draft: null,
@@ -903,17 +985,73 @@ try {
       };
       return route.fulfill({ json: { task: generationTask } });
     }
+    if (suffix === '/environment-generation/fixture-generation/reply' && method === 'POST') {
+      const body = request.postDataJSON();
+      assert.equal(body.answers.length, expectedReplyCount);
+      if (expectedReplyCount === 4) {
+        assert.deepEqual(
+          body.answers.find((a: { questionId: string }) => a.questionId === 'multi').values,
+          ['登录', '权限'],
+        );
+        assert.equal(
+          body.answers.find((a: { questionId: string }) => a.questionId === 'confirm').confirmed,
+          false,
+        );
+      }
+      if (rejectReplyOnce) {
+        rejectReplyOnce = false;
+        return route.fulfill({
+          status: 503,
+          json: { error: { code: 'SYNTHETIC_FAILURE', message: '合成发送失败，请稍后重试' } },
+        });
+      }
+      structuredQuestions = false;
+      generationNeedsInput = false;
+      generationTask = {
+        ...generationTask,
+        status: 'running',
+        requirements: body.requirements,
+        attachments: mockPreparationAttachments(body.attachments),
+        questions: [],
+        conversation: [
+          {
+            taskId: 'answered',
+            at: new Date().toISOString(),
+            requirements: '',
+            summary: '合成确认',
+            questions: syntheticQuestions,
+            answers: body.answers,
+          },
+        ],
+      };
+      return route.fulfill({ json: { task: generationTask } });
+    }
     if (suffix === '/environment-generation/fixture-generation' && method === 'DELETE') {
+      if (failGenerationStop)
+        return route.fulfill({ status: 503, json: { error: { message: '合成停止分析失败' } } });
       generationTask = { ...generationTask, status: 'cancelled', error: '配置生成已停止' };
       return route.fulfill({ json: { task: generationTask } });
     }
     if (suffix === '/environment-generation/fixture-generation' && method === 'GET') {
+      if (failGenerationPoll)
+        return route.fulfill({ status: 503, json: { error: { message: '合成进度连接失败' } } });
       if (holdGeneration || generationTask?.status !== 'running')
         return route.fulfill({ json: { task: generationTask } });
       generationTask = {
         ...generationTask,
-        status: generationNeedsInput ? 'needs_input' : 'completed',
-        draft: generationNeedsInput ? null : environmentDraft,
+        status: generationNeedsInput || structuredQuestions ? 'needs_input' : 'completed',
+        draft:
+          generationNeedsInput ||
+          structuredQuestions ||
+          configuration.runtimeMode === 'repository-only'
+            ? null
+            : environmentDraft,
+        questions: structuredQuestions ? syntheticQuestions : [],
+        summary: structuredQuestions
+          ? '需要确认几个业务选择（合成交互测试）'
+          : configuration.runtimeMode === 'repository-only'
+            ? '插件测试建议（合成）：验证目标宿主版本的安装、加载与卸载；尚未实际执行。'
+            : '',
         targetCommit: 'a'.repeat(40),
         missingInputs: generationNeedsInput
           ? [{ item: '上传 .env.test', reason: '需要测试配置文件', destination: 'files' }]
@@ -992,6 +1130,8 @@ try {
       return route.fulfill({ json: { project: newProject } });
     }
     if (suffix === '/configuration' && method === 'PUT') {
+      if (failInlineConfiguration)
+        return route.fulfill({ status: 503, json: { error: { message: '合成配置保存失败' } } });
       if (holdConfiguration) await configurationGate;
       Object.assign(configuration, request.postDataJSON());
       newProject.configRevision += 1;
@@ -1088,33 +1228,221 @@ try {
   await page.getByRole('combobox', { name: 'GitHub Token', exact: true }).click();
   await page.getByRole('option', { name: '合成共享 Token', exact: true }).click();
   await page.getByRole('button', { name: '验证仓库并进入项目设置' }).click();
-  await page.getByRole('heading', { name: '测试策略' }).waitFor();
-  assert.equal(new URL(page.url()).pathname, `/projects/${newProject.projectId}/settings/testing`);
+  await page.getByText('等待分析项目', { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).pathname, `/projects/${newProject.projectId}/settings`);
+  assert.equal(await page.getByRole('navigation', { name: '项目设置分组' }).count(), 0);
+  assert.equal(await page.getByRole('link', { name: '运行准备', exact: true }).count(), 0);
+  await openConfig('测试规则');
   assert.equal((await page.locator('body').innerText()).includes('synthetic-secret-token'), false);
 
   await page.getByRole('combobox', { name: '语言', exact: true }).click();
   await page.getByRole('option', { name: 'English', exact: true }).click();
   await page.getByRole('button', { name: '保存测试策略' }).click();
   await page.getByText(/项目配置已保存/).waitFor();
-  await page.getByRole('link', { name: '运行环境', exact: true }).click();
+  await closeConfig();
   assert.equal(await page.getByLabel('测试网址').count(), 0);
   assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 0);
+  assert.equal(await page.getByRole('button', { name: '发送', exact: true }).count(), 1);
+  assert.equal(await page.getByLabel('给罗网发送消息').isVisible(), true);
+  assert.equal(await page.getByRole('list', { name: '准备流程' }).count(), 0);
+  assert.equal(await page.locator('.preparation-validation').count(), 0);
+  assert.equal(await page.getByRole('button', { name: /^方案与文件/ }).count(), 0);
+  const initialContent = await page.locator('.preparation-workspace').innerText();
+  assert.ok(!initialContent.includes('前后端'));
+  assert.ok(initialContent.length < 320);
+  await page.getByRole('heading', { name: '先让罗网了解这个项目', exact: true }).waitFor();
+  await page
+    .getByText('读取项目代码和已有设置，找出测试所需的条件，再与你确认缺项。', { exact: true })
+    .waitFor();
+  assert.equal(
+    await page.getByRole('button', { name: '分析项目', exact: true }).getAttribute('form'),
+    'preparation-feedback',
+  );
+  assert.ok(
+    (
+      await page.getByRole('button', { name: '分析项目', exact: true }).getAttribute('class')
+    )?.includes('button-primary'),
+  );
+  assert.equal(await page.locator('.preparation-composer button[type=submit]').count(), 1);
+  await page.getByRole('button', { name: '高级配置', exact: true }).click();
+  await page.keyboard.press('Escape');
+  assert.equal(
+    await page
+      .getByRole('button', { name: '高级配置', exact: true })
+      .evaluate((el) => el === document.activeElement),
+    true,
+  );
+  if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+    await page.screenshot({
+      path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-workspace-empty.png`,
+      fullPage: true,
+    });
   holdGeneration = true;
-  await page.getByRole('button', { name: '分析项目并准备方案', exact: true }).click();
-  const progress = page.getByRole('dialog', { name: 'AI 正在准备测试方案', exact: true });
+  const composer = page.getByLabel('给罗网发送消息');
+  assert.equal(
+    await page.getByRole('button', { name: '先了解项目（推荐）', exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    await page.getByRole('button', { name: '我来补充测试目标', exact: true }).count(),
+    0,
+  );
+  assert.equal(await page.getByRole('article', { name: '罗网的消息', exact: true }).count(), 0);
+  assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 0);
+  await composer.fill('');
+  const quickRequest = page.waitForRequest(
+    (request) => request.method() === 'POST' && request.url().endsWith('/environment-generation'),
+  );
+  await page.getByRole('button', { name: '分析项目', exact: true }).click();
+  assert.equal((await quickRequest).postDataJSON().requirements, '请分析项目并提出测试准备建议。');
+  await page.getByRole('dialog', { name: '正在分析项目', exact: true }).waitFor();
+  assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 1);
+  assert.equal(await page.getByRole('group', { name: '项目分析引导', exact: true }).count(), 0);
+  assert.equal(
+    writes.filter((write) => write.endsWith('/apply') || write.endsWith('/environment-validation'))
+      .length,
+    0,
+  );
+  await page.getByRole('button', { name: '停止分析', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '正在分析项目', exact: true })
+    .waitFor({ state: 'hidden' });
+  generationTask = {
+    ...generationTask,
+    status: 'failed',
+    error: '读取项目准备状态失败，尚未调用 AI；请重试，若持续失败请联系管理员',
+  };
+  await page.reload();
+  const failureMessage = page.getByRole('article', { name: '操作记录', exact: true });
+  await failureMessage.getByRole('alert').filter({ hasText: '读取项目准备状态失败' }).waitFor();
+  assert.equal(await page.getByRole('article', { name: '罗网的消息', exact: true }).count(), 0);
+  assert.ok(!(await failureMessage.innerText()).includes('补充测试目标'));
+  assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 1);
+  if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+    await page.screenshot({
+      path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-context-failure.png`,
+      fullPage: true,
+    });
+  const contextRetryRequest = page.waitForRequest(
+    (request) => request.method() === 'POST' && request.url().endsWith('/environment-generation'),
+  );
+  await failureMessage.getByRole('button', { name: '重试分析', exact: true }).click();
+  assert.equal((await contextRetryRequest).postDataJSON().replyToTaskId, 'fixture-generation');
+  await page.getByRole('dialog', { name: '正在分析项目', exact: true }).waitFor();
+  await page
+    .getByRole('article', { name: '操作记录', exact: true })
+    .getByText('读取项目准备状态失败，尚未调用 AI；请重试，若持续失败请联系管理员', { exact: true })
+    .waitFor();
+  assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 2);
+  await page.getByRole('button', { name: '停止分析', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '正在分析项目', exact: true })
+    .waitFor({ state: 'hidden' });
+  // A managed-mode answer is a message, not an environment draft or a readiness proof.
+  generationTask = {
+    ...generationTask,
+    status: 'completed',
+    summary: '只解释当前测试范围，没有生成新的环境方案（合成回复）。',
+    error: null,
+    draft: null,
+  };
+  await page.reload();
+  await page.getByText('准备建议已整理', { exact: true }).waitFor();
+  await page
+    .getByText('只解释当前测试范围，没有生成新的环境方案（合成回复）。', { exact: true })
+    .waitFor();
+  assert.equal(
+    await page.getByRole('button', { name: '确认方案，保存并验证', exact: true }).count(),
+    0,
+  );
+  assert.equal(await page.getByRole('link', { name: /^(前往测试页|开始测试)$/ }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '分析项目', exact: true }).count(), 0);
+  // A fresh synthetic project state for the independent composer/attachment journey.
+  generationTask = null;
+  await page.reload();
+  await page.getByRole('button', { name: '分析项目', exact: true }).waitFor();
+  const generationsBeforeComposer = writes.filter((write) =>
+    write.endsWith('/environment-generation'),
+  ).length;
+  await composer.fill('验证 Pi 插件安装与加载');
+  await composer.press('Shift+Enter');
+  await composer.press('End');
+  await composer.type('不连接真实微信账号');
+  assert.equal(
+    writes.filter((write) => write.endsWith('/environment-generation')).length,
+    generationsBeforeComposer,
+  );
+  await page.getByLabel('选择图片或附件').setInputFiles([
+    { name: '目标.md', mimeType: 'text/markdown', buffer: Buffer.from('优先验证安装与卸载') },
+    {
+      name: '示意.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNuoAAAAASUVORK5CYII=',
+        'base64',
+      ),
+    },
+  ]);
+  await page
+    .locator('.preparation-pending-attachments')
+    .getByText('示意.png', { exact: true })
+    .waitFor();
+  assert.equal(await page.locator('.preparation-pending-attachments img').count(), 1);
+  await page.getByRole('button', { name: '移除附件 示意.png', exact: true }).click();
+  assert.equal(await page.locator('.preparation-pending-attachments li').count(), 1);
+  await composer.press('Enter');
+  const progress = page.getByRole('dialog', { name: '正在分析项目', exact: true });
   await progress.waitFor();
-  await progress.getByText(/synthetic-main-model.*最高可用思考等级.*high/).waitFor();
-  await progress.getByText(/总时限 30 分钟/).waitFor();
+  await progress.getByText('正在了解项目功能和现有测试', { exact: true }).waitFor();
+  assert.equal(await progress.locator('details').count(), 0);
+  assert.equal(await progress.locator('.busy-assistant-character').count(), 1);
+  assert.equal(await progress.getByText(/已用时/).count(), 0);
+  assert.equal(await progress.getByText(/synthetic-main-model.*思考等级/).isVisible(), false);
+  assert.equal(await page.getByRole('link', { name: '概览', exact: true }).count(), 1);
+  await assert.rejects(() =>
+    page.getByRole('link', { name: '概览', exact: true }).click({ timeout: 250 }),
+  );
+  failGenerationPoll = true;
+  await progress
+    .getByRole('alert')
+    .getByText(/暂时无法更新分析进度/)
+    .waitFor();
+  assert.equal(
+    await progress.getByRole('button', { name: '停止分析', exact: true }).isEnabled(),
+    true,
+  );
+  failGenerationPoll = false;
+  await progress.getByRole('alert').waitFor({ state: 'hidden' });
+  generationTask = { ...generationTask, progressStage: undefined };
+  await progress.getByText('正在分析项目，请稍候…', { exact: true }).waitFor();
+  generationTask = { ...generationTask, progressStage: 'configuration' };
+  await progress.getByText('正在核对已有设置和测试条件', { exact: true }).waitFor();
+  if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+    await page.screenshot({
+      path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-analysis-default.png`,
+      fullPage: false,
+    });
+  await progress.getByRole('button', { name: '停止分析', exact: true }).focus();
+  assert.equal(
+    await progress
+      .getByRole('button', { name: '停止分析', exact: true })
+      .evaluate((el) => el === document.activeElement),
+    true,
+  );
+  assert.equal(await progress.getByRole('button').count(), 1);
+  await page.locator('.preparation-message-user').getByText('目标.md', { exact: true }).waitFor();
+  assert.equal(await page.locator('.preparation-pending-attachments li').count(), 0);
+  assert.equal(await progress.getByText('技术详情', { exact: true }).count(), 0);
   await page.keyboard.press('Escape');
   assert.equal(await progress.isVisible(), true);
   await assert.rejects(() =>
     page.getByRole('combobox', { name: '执行服务器', exact: true }).click({ timeout: 250 }),
   );
-  await page.keyboard.press('Tab');
   assert.equal(
-    await progress.evaluate((element) => element.contains(document.activeElement)),
+    await page.getByRole('button', { name: '高级配置', exact: true }).isDisabled(),
     true,
   );
+  assert.equal(await page.getByLabel('给罗网发送消息').isDisabled(), true);
   for (const width of [768, 1024, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     const bounds = await progress.boundingBox();
@@ -1125,12 +1453,20 @@ try {
         fullPage: false,
       });
   }
+  failGenerationStop = true;
+  await progress.getByRole('button', { name: '停止分析', exact: true }).click();
+  await progress.getByRole('alert').getByText('合成停止分析失败', { exact: true }).waitFor();
+  assert.equal(
+    await progress.getByRole('button', { name: '停止分析', exact: true }).isEnabled(),
+    true,
+  );
+  failGenerationStop = false;
   await page.reload();
   await progress.waitFor();
-  await progress.getByRole('button', { name: '停止分析', exact: true }).click();
+  await page.getByRole('button', { name: '停止分析', exact: true }).click();
   await progress.waitFor({ state: 'hidden' });
   holdGeneration = false;
-  await page.getByRole('button', { name: '分析项目并准备方案', exact: true }).click();
+  await page.getByRole('button', { name: '发送', exact: true }).click();
   const definitionEditor = page.getByLabel('配置内容（JSON）');
   await page.getByText('完整网页与后端（合成交互测试）', { exact: true }).waitFor();
   assert.equal(await definitionEditor.isVisible(), false);
@@ -1147,11 +1483,23 @@ try {
       });
   }
   assert.equal(writes.filter((write) => write.endsWith('/environment-validation')).length, 0);
-  await page.getByLabel('告诉 AI 要调整什么（可选）').fill('需要管理员身份');
-  await page.getByRole('button', { name: '按我的要求调整方案', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '重新生成', exact: true }).click();
+  await page.getByLabel('给罗网发送消息').fill('需要管理员身份');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
-  await page.getByText('技术详情与高级编辑（通常无需修改）', { exact: true }).click();
+  await page.getByRole('button', { name: /^方案与文件/ }).click();
+  const filesDialog = page.getByRole('dialog', { name: '方案与文件', exact: true });
+  await filesDialog.getByText('待确认草案 · 尚未保存', { exact: true }).waitFor();
+  await filesDialog.getByText(/^查看生成的配置文件/).click();
+  for (const width of [768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const bounds = await filesDialog.boundingBox();
+    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width);
+    if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+      await page.screenshot({
+        path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-files-dialog-${width}.png`,
+        fullPage: false,
+      });
+  }
   await page.getByText('高级：查看 / 编辑原始 JSON', { exact: true }).click();
   await definitionEditor.waitFor();
   assert.equal(configuration.generatedDefinition, null);
@@ -1164,30 +1512,49 @@ try {
     true,
   );
   assert.equal(await page.getByText('查看旧方案说明', { exact: true }).count(), 0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '打开方案与文件修正', exact: true }).click();
   draft.generatedDefinition.summary = '人工修改';
   await definitionEditor.fill(JSON.stringify(draft));
+  await page
+    .getByRole('dialog', { name: '方案与文件', exact: true })
+    .getByRole('button', { name: '关闭', exact: true })
+    .click();
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '按反馈重新生成方案？', exact: true })
+    .getByRole('button', { name: '继续编辑', exact: true })
+    .click();
   await saveConfiguration('仅保存方案');
   assert.equal(configuration.generatedDefinition!.summary, '人工修改');
-  await page.getByRole('button', { name: '重新分析项目', exact: true }).click();
+  await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
-  if (!(await page.getByText('高级：查看 / 编辑原始 JSON', { exact: true }).isVisible()))
-    await page.getByText('技术详情与高级编辑（通常无需修改）', { exact: true }).click();
+  await page.getByRole('button', { name: /^方案与文件/ }).click();
   if (!(await definitionEditor.isVisible()))
     await page.getByText('高级：查看 / 编辑原始 JSON', { exact: true }).click();
   await page.getByText('上次保存的配置', { exact: true }).waitFor();
   assert.equal(configuration.generatedDefinition!.summary, '人工修改');
+  await page.keyboard.press('Escape');
+  assert.equal(
+    await page
+      .getByRole('button', { name: /^方案与文件/ })
+      .evaluate((el) => el === document.activeElement),
+    true,
+  );
   await saveConfiguration('确认方案，保存并验证');
-  await page.getByRole('button', { name: '让 AI 分析失败并提出修正', exact: true }).waitFor();
+  await page.getByLabel('附上最近一次验证失败').check();
   const retryRequest = page.waitForRequest(
     (request) => request.method() === 'POST' && request.url().endsWith('/environment-generation'),
   );
-  await page.getByRole('button', { name: '让 AI 分析失败并提出修正', exact: true }).click();
+  await page.getByRole('button', { name: '发送', exact: true }).click();
   assert.equal((await retryRequest).postDataJSON().useValidationFailure, true);
   await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
   await page.getByRole('button', { name: '放弃草案', exact: true }).click();
   validationShouldFail = false;
   await page.getByRole('button', { name: '验证已保存方案', exact: true }).click();
-  await page.getByText('已完成所配置的准备核验', { exact: true }).waitFor();
+  await page.getByText('准备核验已通过', { exact: true }).waitFor();
+  assert.equal(await page.getByText('检查应用健康 · 1.3 秒', { exact: true }).isVisible(), false);
+  await page.locator('.preparation-validation > summary').click();
   await page.getByText('检查应用健康 · 1.3 秒', { exact: true }).waitFor();
   await page.getByText('清理验证环境 · 不到 1 秒', { exact: true }).waitFor();
   await page
@@ -1196,20 +1563,333 @@ try {
     })
     .waitFor();
   generationNeedsInput = true;
-  await page.getByRole('button', { name: '重新分析项目', exact: true }).click();
+  await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByText('上传 .env.test', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '仅保存方案', exact: true }).count(), 0);
-  assert.ok(
-    (
-      await page.getByRole('link', { name: '上传配置文件', exact: true }).getAttribute('href')
-    )?.endsWith('/settings/files'),
+  assert.equal(
+    await page.getByRole('button', { name: '上传配置文件', exact: true }).isVisible(),
+    true,
   );
   await page.reload();
   await page.getByText('上传 .env.test', { exact: true }).waitFor();
   generationNeedsInput = false;
-  await page.getByRole('combobox', { name: '运行模式', exact: true }).click();
+  structuredQuestions = true;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('group', { name: '选择主测试身份', exact: true }).waitFor();
+  await page.reload();
+  await page.getByRole('group', { name: '选择主测试身份', exact: true }).waitFor();
+  assert.equal(
+    await page.getByRole('button', { name: '提交回答并继续分析', exact: true }).count(),
+    0,
+  );
+  assert.equal(await page.getByRole('button', { name: '发送', exact: true }).count(), 1);
+  assert.ok((await page.locator('.preparation-avatar-user').count()) > 0);
+  assert.ok(
+    (await page
+      .locator('.preparation-avatar-assistant img[src="/brand/assistant/avatar-ui.webp"]')
+      .count()) > 0,
+  );
+  assert.equal(await page.locator('.preparation-question-sheet').count(), 1);
+  assert.equal(await page.locator('.preparation-config-action').count(), 1);
+  const choiceAppearance = await page
+    .getByRole('group', { name: '选择主测试身份', exact: true })
+    .evaluate((group) => {
+      const labels = Array.from(group.querySelectorAll('.question-options label'));
+      const first = getComputedStyle(labels[0]);
+      const other = getComputedStyle(labels.at(-1)!);
+      return {
+        sameFill: first.backgroundColor === other.backgroundColor,
+        sameInk: first.color === other.color,
+        cursor: other.cursor,
+        border: getComputedStyle(group).borderTopWidth,
+      };
+    });
+  assert.deepEqual(choiceAppearance, {
+    sameFill: true,
+    sameInk: true,
+    cursor: 'pointer',
+    border: '0px',
+  });
+  const repliesBefore = writes.filter((write) => write.endsWith('/reply')).length;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  assert.equal(writes.filter((write) => write.endsWith('/reply')).length, repliesBefore);
+  await page.getByLabel('访客', { exact: true }).check();
+  assert.equal(
+    await page.locator('.preparation-send-group .preparation-answer-status').innerText(),
+    '1 项回答将一起发送',
+  );
+  await page.getByRole('link', { name: '概览', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '离开准备对话？', exact: true })
+    .getByRole('button', { name: '继续编辑', exact: true })
+    .click();
+  assert.equal(await page.getByLabel('访客', { exact: true }).isChecked(), true);
+  await composer.fill('另外能否用 Mock 模拟微信？其余问题稍后回答。');
+  await page.getByLabel('选择图片或附件').setInputFiles({
+    name: 'reply.md',
+    mimeType: 'text/markdown',
+    buffer: Buffer.from('只使用合成数据'),
+  });
+  await page
+    .locator('.preparation-pending-attachments')
+    .getByText('reply.md', { exact: true })
+    .waitFor();
+  expectedReplyCount = 1;
+  rejectReplyOnce = true;
+  await composer.press('Enter');
+  await page.getByText('合成发送失败，请稍后重试', { exact: true }).first().waitFor();
+  await page.getByRole('group', { name: '选择主测试身份', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('访客', { exact: true }).isChecked(), true);
+  assert.equal(await composer.inputValue(), '另外能否用 Mock 模拟微信？其余问题稍后回答。');
+  assert.equal(await page.locator('.preparation-pending-attachments li').count(), 1);
+  const partialReply = page.waitForRequest(
+    (request) => request.method() === 'POST' && request.url().endsWith('/reply'),
+  );
+  await composer.press('Enter');
+  const partialBody = (await partialReply).postDataJSON();
+  assert.deepEqual(partialBody.answers, [{ questionId: 'single', values: ['访客'] }]);
+  assert.equal(partialBody.requirements, '另外能否用 Mock 模拟微信？其余问题稍后回答。');
+  assert.equal(partialBody.attachments[0].name, 'reply.md');
+  await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
+  await page.getByText(/选择主测试身份\s+•\s+访客/).waitFor();
+  assert.equal(await composer.inputValue(), '');
+  assert.equal(await page.locator('.preparation-pending-attachments li').count(), 0);
+  assert.equal(writes.filter((write) => write.endsWith('/reply')).length, repliesBefore + 2);
+  await page.getByRole('button', { name: '放弃草案', exact: true }).click();
+  structuredQuestions = true;
+  expectedReplyCount = 4;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('group', { name: '选择主测试身份', exact: true }).waitFor();
+  await page
+    .getByRole('group', { name: '选择主测试身份', exact: true })
+    .getByLabel('其他', { exact: true })
+    .check();
+  await page
+    .getByRole('group', { name: '选择主测试身份', exact: true })
+    .getByLabel('你的其他方案', { exact: true })
+    .fill('维护者身份');
+  await page.getByLabel('访客', { exact: true }).check();
+  assert.equal(
+    await page
+      .getByRole('group', { name: '选择主测试身份', exact: true })
+      .getByLabel('你的其他方案', { exact: true })
+      .count(),
+    0,
+  );
+  await page
+    .getByRole('group', { name: '本轮测试范围', exact: true })
+    .getByLabel('登录', { exact: true })
+    .check();
+  await page
+    .getByRole('group', { name: '本轮测试范围', exact: true })
+    .getByLabel('权限', { exact: true })
+    .check();
+  await page.getByLabel('你的回答', { exact: true }).fill('不要发送真实短信');
+  const confirmation = page.getByRole('group', { name: '允许使用合成数据？', exact: true });
+  await confirmation.getByLabel('其他', { exact: true }).check();
+  const beforeIncomplete = writes.filter((write) => write.endsWith('/reply')).length;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page
+    .getByText('已选择“其他”的问题需要填写具体说明；回答和消息尚未发送。', { exact: true })
+    .waitFor();
+  assert.equal(writes.filter((write) => write.endsWith('/reply')).length, beforeIncomplete);
+  await confirmation.getByLabel('你的其他方案', { exact: true }).fill('使用匿名公开数据');
+  await page.getByLabel('不同意，请重新考虑', { exact: true }).check();
+  await page.getByRole('button', { name: '上传配置文件', exact: true }).click();
+  const inlineConfig = page.getByRole('region', { name: '对话中的配置', exact: true });
+  await inlineConfig.waitFor();
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  await inlineConfig.getByLabel('项目内相对路径', { exact: true }).fill('draft.env');
+  assert.equal(
+    await page.getByRole('button', { name: '继续分析', exact: true }).isDisabled(),
+    true,
+  );
+  await inlineConfig.getByRole('button', { name: '收起配置', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '收起配置？', exact: true })
+    .getByRole('button', { name: '继续编辑', exact: true })
+    .click();
+  assert.equal(
+    await inlineConfig.getByLabel('项目内相对路径', { exact: true }).inputValue(),
+    'draft.env',
+  );
+  await inlineConfig.getByRole('button', { name: '收起配置', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '收起配置？', exact: true })
+    .getByRole('button', { name: '放弃并收起', exact: true })
+    .click();
+  assert.equal(await page.getByLabel('访客', { exact: true }).isChecked(), true);
+  for (const width of [768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    await page.waitForFunction(() => document.documentElement.scrollHeight <= innerHeight + 1);
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      true,
+    );
+    if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+      await page.screenshot({
+        path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-dialogue-${width}.png`,
+        fullPage: true,
+      });
+  }
+  const beforeReply = writes.filter(
+    (write) =>
+      write.endsWith('/configuration') ||
+      write.endsWith('/apply') ||
+      write.endsWith('/environment-validation'),
+  ).length;
+  await composer.fill('完整回答附上补充说明');
+  await page.getByLabel('选择图片或附件').setInputFiles({
+    name: 'complete.md',
+    mimeType: 'text/markdown',
+    buffer: Buffer.from('额外限制'),
+  });
+  await page
+    .locator('.preparation-pending-attachments')
+    .getByText('complete.md', { exact: true })
+    .waitFor();
+  const fullReply = page.waitForRequest(
+    (request) => request.method() === 'POST' && request.url().endsWith('/reply'),
+  );
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  const fullBody = (await fullReply).postDataJSON();
+  assert.equal(fullBody.answers.length, 4);
+  assert.equal(fullBody.requirements, '完整回答附上补充说明');
+  assert.equal(fullBody.attachments[0].name, 'complete.md');
+  await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
+  assert.equal(
+    writes.filter(
+      (write) =>
+        write.endsWith('/configuration') ||
+        write.endsWith('/apply') ||
+        write.endsWith('/environment-validation'),
+    ).length,
+    beforeReply,
+  );
+  await page.getByText(/允许使用合成数据？\s+不同意/).waitFor();
+  await page.getByRole('button', { name: '放弃草案', exact: true }).click();
+  structuredQuestions = true;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('group', { name: '选择主测试身份', exact: true }).waitFor();
+  await page.getByLabel('访客', { exact: true }).check();
+  await composer.fill('保存配置后继续分析，保留这段文字');
+  await page.getByLabel('选择图片或附件').setInputFiles({
+    name: 'retained.md',
+    mimeType: 'text/markdown',
+    buffer: Buffer.from('保留附件'),
+  });
+  await page
+    .locator('.preparation-pending-attachments')
+    .getByText('retained.md', { exact: true })
+    .waitFor();
+  generationTask = { ...generationTask, stale: true };
+  await openConfig('测试规则');
+  await page.getByRole('combobox', { name: '语言', exact: true }).click();
+  await page.getByRole('option', { name: '简体中文', exact: true }).click();
+  await saveConfiguration('保存测试策略');
+  await closeConfig();
+  await page.getByText('未发送的回答已过期，不会自动丢弃。', { exact: false }).waitFor();
+  const beforeStale = writes.filter(
+    (write) => write.endsWith('/environment-generation') || write.endsWith('/reply'),
+  ).length;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  assert.equal(
+    writes.filter((write) => write.endsWith('/environment-generation') || write.endsWith('/reply'))
+      .length,
+    beforeStale,
+  );
+  await page.getByRole('button', { name: '清除过期回答', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '清除过期回答？', exact: true })
+    .getByRole('button', { name: '保留回答', exact: true })
+    .click();
+  assert.equal(await page.getByLabel('访客', { exact: true }).isChecked(), true);
+  await page.getByRole('button', { name: '清除过期回答', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '清除过期回答？', exact: true })
+    .getByRole('button', { name: '清除过期回答', exact: true })
+    .click();
+  assert.equal(await composer.inputValue(), '保存配置后继续分析，保留这段文字');
+  assert.equal(await page.locator('.preparation-pending-attachments li').count(), 1);
+  structuredQuestions = false;
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
+  await page.getByRole('button', { name: '放弃草案', exact: true }).click();
+  structuredQuestions = true;
+  syntheticQuestions[4] = {
+    ...syntheticQuestions[4],
+    action: 'execution',
+    prompt: '请选择适合插件的运行方式',
+  };
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: '选择运行环境', exact: true }).click();
+  await inlineConfig.waitFor();
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  const beforeInlineSave = writes.filter(
+    (write) =>
+      write.endsWith('/environment-generation') || write.endsWith('/environment-validation'),
+  ).length;
+  await inlineConfig.getByRole('combobox', { name: '运行模式', exact: true }).click();
   await page.getByRole('option', { name: '仅仓库测试', exact: true }).click();
   assert.equal(await page.getByLabel('测试网址').count(), 0);
+  assert.equal(
+    await page.getByRole('button', { name: '继续分析', exact: true }).isDisabled(),
+    true,
+  );
+  assert.equal(await page.locator('.preparation-inline-fields').count(), 1);
+  failInlineConfiguration = true;
+  await inlineConfig.getByRole('button', { name: '保存运行方式', exact: true }).click();
+  await inlineConfig.getByRole('alert').getByText('合成配置保存失败', { exact: true }).waitFor();
+  await inlineConfig
+    .getByRole('combobox', { name: '运行模式', exact: true })
+    .getByText('仅仓库测试', { exact: true })
+    .waitFor();
+  assert.equal(await inlineConfig.getByRole('status').count(), 0);
+  failInlineConfiguration = false;
+  for (const width of [768, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    const bounds = await inlineConfig.boundingBox();
+    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width);
+    if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+      await page.screenshot({
+        path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-inline-config-failure-${width}.png`,
+        fullPage: false,
+      });
+  }
+  generationTask = { ...generationTask, stale: true };
+  await inlineConfig.getByRole('button', { name: '保存运行方式', exact: true }).click();
+  await inlineConfig
+    .getByRole('status')
+    .getByText(/运行方式已保存：仅仓库测试/)
+    .waitFor();
+  await inlineConfig.getByRole('button', { name: '继续修改', exact: true }).waitFor();
+  assert.equal(
+    await inlineConfig.getByRole('combobox', { name: '运行模式', exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    writes.filter(
+      (write) =>
+        write.endsWith('/environment-generation') || write.endsWith('/environment-validation'),
+    ).length,
+    beforeInlineSave,
+  );
+  if (process.env.CATCHNET_PREPARATION_EVIDENCE_DIR)
+    await page.screenshot({
+      path: `${process.env.CATCHNET_PREPARATION_EVIDENCE_DIR}/synthetic-inline-config-saved.png`,
+      fullPage: false,
+    });
+  structuredQuestions = false;
+  await page.getByRole('button', { name: '继续分析', exact: true }).click();
+  await page.getByText('准备建议已整理', { exact: true }).waitFor();
+  await page.getByRole('link', { name: '前往测试页', exact: true }).waitFor();
+  assert.equal(configuration.runtimeMode, 'repository-only');
+  await openConfig('运行环境');
+  const backBounds = await page
+    .getByRole('button', { name: '返回配置总览', exact: true })
+    .boundingBox();
+  const panelBounds = await page.locator('.settings-panel').boundingBox();
+  assert.ok(backBounds && panelBounds && panelBounds.y - backBounds.y - backBounds.height >= 16);
   await page.getByRole('combobox', { name: '运行模式', exact: true }).click();
   await page.getByRole('option', { name: '已有测试环境', exact: true }).click();
   await saveConfiguration('保存运行方式');
@@ -1217,7 +1897,7 @@ try {
   await page.getByRole('button', { name: '保存测试网址' }).click();
   await page.getByText(/项目配置已保存/).waitFor();
 
-  await page.getByRole('link', { name: '测试数据', exact: true }).click();
+  await openConfig('测试数据与账号');
   assert.equal(await page.getByLabel('文件内容', { exact: true }).count(), 0);
   assert.equal(await page.locator('.settings-panel .settings-panel').count(), 0);
   assert.equal(await page.getByText('尚未保存受控文件', { exact: true }).count(), 0);
@@ -1248,7 +1928,18 @@ try {
   await page.getByRole('button', { name: '新增文件', exact: true }).click();
   await page.getByText('受控文件已保存', { exact: true }).waitFor();
   assert.equal(managedFiles[0].path, 'data/seed.sql');
-  await page.getByRole('link', { name: '配置文件', exact: true }).click();
+  await openConfig('配置文件');
+  await page.getByLabel('项目内相对路径', { exact: true }).fill('unsaved.env');
+  await page.keyboard.press('Escape');
+  await page
+    .getByRole('dialog', { name: '关闭配置？', exact: true })
+    .getByRole('button', { name: '继续编辑', exact: true })
+    .click();
+  assert.equal(
+    await page.getByLabel('项目内相对路径', { exact: true }).inputValue(),
+    'unsaved.env',
+  );
+  await page.getByLabel('项目内相对路径', { exact: true }).fill('');
   assert.equal(await page.getByText('尚未保存受控文件', { exact: true }).count(), 0);
   await page.getByLabel('上传文件', { exact: true }).setInputFiles({
     name: 'oversized.env',
@@ -1268,7 +1959,7 @@ try {
   await page.getByLabel('文件内容').fill('FIXTURE=edited\n');
   await page.getByRole('button', { name: '新增文件', exact: true }).click();
   await page.getByText('受控文件已保存', { exact: true }).waitFor();
-  await page.getByRole('link', { name: '触发规则', exact: true }).click();
+  await openConfig('触发规则');
   const scheduledRule = page.getByRole('region', { name: /定时触发测试/ });
   const scheduleSwitch = page.getByRole('switch', { name: '启用定时检查' });
   assert.equal(await page.getByRole('spinbutton', { name: '每隔', exact: true }).isVisible(), true);
@@ -1303,7 +1994,7 @@ try {
   await page.getByLabel('启用定时检查').uncheck();
   await saveConfiguration('保存触发规则');
   assert.equal(configuration.cron, '');
-  await page.getByRole('link', { name: '测试数据', exact: true }).click();
+  await openConfig('测试数据与账号');
   const accountRow = page
     .getByRole('heading', { name: '测试账号', exact: true })
     .locator('xpath=ancestor::section[contains(@class,"settings-group")]');
@@ -1323,11 +2014,12 @@ try {
   assert.equal(await accountRow.getByLabel('测试密码', { exact: true }).inputValue(), '');
   assert.equal((await page.locator('body').innerText()).includes('synthetic-user'), false);
 
-  await page.getByRole('link', { name: '运行准备', exact: true }).click();
+  await openConfig('依赖检查');
   await page.getByRole('button', { name: '准备或重建镜像' }).click();
   await page.getByRole('dialog').getByRole('button', { name: '确认准备镜像' }).click();
   await page.getByText('准备执行镜像完成').waitFor();
   await page.reload();
+  await openConfig('依赖检查');
   await page.getByRole('heading', { name: '仓库与同步' }).waitFor();
   assert.equal(resumeCalls, 0);
   await page.getByRole('button', { name: '重新检查' }).click();
@@ -1368,7 +2060,7 @@ try {
       );
     });
   assert.equal(await page.locator('.overview-hero .button').count(), 1);
-  await page.getByRole('link', { name: '运行准备', exact: true }).click();
+  await openConfig('依赖检查');
   await page.getByRole('heading', { name: '仓库与同步' }).waitFor();
   assert.equal(await page.getByLabel('场景维护模式').count(), 0);
   await page.getByRole('button', { name: '同步场景与报告' }).click();
@@ -1377,11 +2069,13 @@ try {
   await page.getByRole('dialog').getByRole('button', { name: '返回' }).click();
   readinessFailure = true;
   await page.reload();
+  await openConfig('依赖检查');
   await page.getByText('Git 远程检查超时').waitFor();
   await page.getByRole('heading', { name: '仓库与同步' }).waitFor();
   readinessFailure = false;
   readinessGitTimeout = true;
   await page.reload();
+  await openConfig('依赖检查');
   await page
     .getByRole('region', { name: '执行镜像', exact: true })
     .locator('p')
@@ -1400,10 +2094,15 @@ try {
 
   await page.goto(`${origin}/projects/${newProject.projectId}/settings/environment`);
   await page.getByLabel('环境备注（可选）').fill('有未保存修改的合成环境');
+  await closeConfig();
   await page.getByRole('link', { name: '概览', exact: true }).click();
   await page.getByRole('dialog').getByText('当前页面的修改尚未保存。').waitFor();
   await page.getByRole('dialog').getByRole('button', { name: '继续编辑' }).click();
   assert.match(page.url(), /\/settings\/environment$/);
+  await page.getByRole('button', { name: '高级配置', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '放弃并切换' }).click();
+  await page.getByRole('button', { name: '查看 / 修改运行环境', exact: true }).click();
+  await page.getByLabel('环境备注（可选）').fill('重新填写的合成环境');
   holdConfiguration = true;
   const pendingWrite = page.waitForRequest(
     (request) =>
@@ -1412,6 +2111,7 @@ try {
   );
   await page.getByRole('button', { name: '保存测试网址' }).click();
   await pendingWrite;
+  await closeConfig();
   await page.getByRole('link', { name: '项目', exact: true }).click();
   assert.match(page.url(), /\/settings\/environment$/);
   releaseConfiguration();
@@ -1522,7 +2222,7 @@ try {
   await page.getByText('数据清理告警：合成清理告警。该告警不改写正式测试结论。').waitFor();
   const telemetry = page.getByRole('region', { name: '运行时间与模型用量' });
   await telemetry.getByText(/耗时 1 分 30 秒/).waitFor();
-  await telemetry.getByText(/已结束 Session 的部分用量/).waitFor();
+  await telemetry.getByText(/已结束会话的部分用量/).waitFor();
   await telemetry.getByText(/reviewer-audit.*输入 未知/).waitFor();
   await telemetry.getByText(/SDK 估价.*未知/).waitFor();
   await page.getByRole('button', { name: '重试归档', exact: true }).click();
@@ -1576,7 +2276,7 @@ try {
   await page.getByRole('link', { name: '审核', exact: true }).click();
   await page
     .locator('.detail-panel > header')
-    .getByRole('heading', { name: 'AI Reviewer 审核' })
+    .getByRole('heading', { name: '质量审核', exact: true })
     .waitFor();
   await page.getByRole('link', { name: '正式报告', exact: true }).click();
   await page.locator('.detail-panel > header').getByRole('heading', { name: '正式报告' }).waitFor();

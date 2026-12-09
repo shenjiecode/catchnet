@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
+import { LocalEvidenceError } from '../storage/local-evidence.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Logger } from 'pino';
 import type { OssObject } from '../storage/oss.js';
@@ -54,7 +56,7 @@ export async function registerProjectRunRoutes(
     dispatcher: ProjectAutomationDispatcher;
     logger?: Logger;
     reportRoot?: string;
-    readEvidence: (projectId: string, key: string) => Promise<OssObject>;
+    readEvidence: (projectId: string, key: string, storage?: 'local' | 'oss') => Promise<OssObject>;
     checkForTest?: (projectId: string) => Promise<GitPollResult>;
   },
 ): Promise<void> {
@@ -346,7 +348,26 @@ export async function registerProjectRunRoutes(
         if (scopedKey && (scopedKey[1] !== projectId || scopedKey[2] !== runId)) {
           throw new AppError('EVIDENCE_NOT_FOUND', '证据不存在', 404);
         }
-        const object = await options.readEvidence(projectId, reference.objectKey);
+        let object: OssObject;
+        try {
+          object = await options.readEvidence(projectId, reference.objectKey, reference.storage);
+        } catch (error) {
+          if (error instanceof LocalEvidenceError && error.code === 'unavailable')
+            throw new AppError(
+              'LOCAL_EVIDENCE_UNAVAILABLE',
+              '本机证据已不可用，可能已按保留期清理；报告和测试结论仍保留',
+              410,
+            );
+          if (error instanceof LocalEvidenceError)
+            throw new AppError('LOCAL_EVIDENCE_INVALID', '本机证据不存在、不可读或完整性异常', 409);
+          throw error;
+        }
+        if (
+          reference.storage === 'local' &&
+          (object.body.byteLength !== reference.sizeBytes ||
+            createHash('sha256').update(object.body).digest('hex') !== reference.sha256)
+        )
+          throw new AppError('EVIDENCE_INTEGRITY_FAILED', '本机证据完整性校验失败', 409);
         reply.header('cache-control', 'private, no-store');
         reply.header('x-content-type-options', 'nosniff');
         reply.type(safeContentType(reference.contentType));

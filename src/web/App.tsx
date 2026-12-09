@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { displayUserTerms } from '../shared/assistant-presentation';
 import { screenshotInspectionLabel } from '../shared/types';
 
 import { requestJson, toUserMessage } from './api';
@@ -33,7 +34,7 @@ const CONSOLE_VIEWS: Array<{ id: ConsoleView; label: string }> = [
   { id: 'dashboard', label: '总览' },
   { id: 'git', label: 'Git 树' },
   { id: 'scenarios', label: '场景' },
-  { id: 'runs', label: 'Runs' },
+  { id: 'runs', label: '测试记录' },
   { id: 'active', label: '当前测试' },
   { id: 'settings', label: '配置' },
 ];
@@ -294,7 +295,7 @@ function RepositoryWorkspace() {
       !initialRef ||
       !(await dialogs.confirm({
         title: '创建分支并启动初始化？',
-        message: `将从 ${initialRef} 首次创建场景测试分支并启动初始化 Run。`,
+        message: `将从 ${initialRef} 首次创建场景测试分支并开始初始化测试。`,
         confirmLabel: '确认创建',
       }))
     )
@@ -583,7 +584,7 @@ function DashboardPanel({ onNavigate }: { onNavigate: (view: ConsoleView) => voi
           <Metric
             label="上次已完成目标"
             value={shortSha(dashboard.progress.lastCompletedTarget)}
-            detail={last ? `${last.result} · ${shortSha(last.runId)}` : '尚无可推进 Run'}
+            detail={last ? `${last.result} · ${shortSha(last.runId)}` : '尚无可推进的测试记录'}
           />
           <Metric
             label="待测提交"
@@ -591,7 +592,7 @@ function DashboardPanel({ onNavigate }: { onNavigate: (view: ConsoleView) => voi
             detail={shortSha(dashboard.progress.latestTestableCommit)}
           />
           <Metric
-            label="当前 Run"
+            label="当前测试"
             value={dashboard.activeRun ? dashboard.activeRun.stage : '空闲'}
             detail={dashboard.activeRun ? shortSha(dashboard.activeRun.run.runId) : '没有正在执行'}
           />
@@ -729,13 +730,13 @@ function DashboardPanel({ onNavigate }: { onNavigate: (view: ConsoleView) => voi
 
       <section className="panel" aria-labelledby="recent-runs-title">
         <div className="section-heading">
-          <h2 id="recent-runs-title">最近 Runs</h2>
+          <h2 id="recent-runs-title">最近测试记录</h2>
           <button className="button-link" type="button" onClick={() => onNavigate('runs')}>
             全部 Runs
           </button>
         </div>
         {dashboard.recentRuns.length === 0 ? (
-          <p className="muted">暂无 Run 记录</p>
+          <p className="muted">暂无测试记录</p>
         ) : (
           <RunSummaryTable runs={dashboard.recentRuns.slice(0, 6)} />
         )}
@@ -763,7 +764,7 @@ function RunRequestForm({ onSubmitted }: { onSubmitted: (message: string) => voi
       );
       onSubmitted(
         result.runId
-          ? `Run 已开始：${shortSha(result.runId)}`
+          ? `测试已开始：${shortSha(result.runId)}`
           : `请求已进入队列：#${result.queueId}`,
       );
     } catch (cause: unknown) {
@@ -970,7 +971,7 @@ function RunsPanel() {
       setStale(false);
       setError('');
     } catch (cause: unknown) {
-      setError(toUserMessage(cause, '无法读取 Runs'));
+      setError(toUserMessage(cause, '无法读取测试记录'));
       setStale(runs.length > 0);
     } finally {
       setLoading(false);
@@ -990,7 +991,7 @@ function RunsPanel() {
       setSelected(result.run);
       setError('');
     } catch (cause: unknown) {
-      setError(toUserMessage(cause, '无法读取 Run 详情'));
+      setError(toUserMessage(cause, '无法读取测试详情'));
     } finally {
       setBusyRun('');
     }
@@ -1000,7 +1001,7 @@ function RunsPanel() {
     if (
       !(await dialogs.confirm({
         title: '重试归档？',
-        message: `将重新执行 Run ${runId} 的归档。`,
+        message: `将重新归档测试记录 ${runId}。`,
         confirmLabel: '确认重试',
       }))
     )
@@ -1030,11 +1031,11 @@ function RunsPanel() {
       <div className="section-heading">
         <div>
           <p className="eyebrow">RUN STORE</p>
-          <h2 id="runs-title">测试 Runs</h2>
+          <h2 id="runs-title">测试记录</h2>
         </div>
         <div className="action-row">
           <select
-            aria-label="Run 状态筛选"
+            aria-label="测试状态筛选"
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
           >
@@ -1057,10 +1058,12 @@ function RunsPanel() {
       {error && <p className="notice notice-error">{error}</p>}
       {stale && (
         <p className="notice notice-warning" role="status">
-          当前显示的是上一次成功读取的 Run 缓存，可能陈旧。
+          当前显示的是上一次成功读取的测试记录缓存，可能陈旧。
         </p>
       )}
-      {!loading && visibleRuns.length === 0 && <p className="empty-state">暂无符合条件的 Run。</p>}
+      {!loading && visibleRuns.length === 0 && (
+        <p className="empty-state">暂无符合条件的测试记录。</p>
+      )}
       {visibleRuns.length > 0 && (
         <RunSummaryTable
           runs={visibleRuns}
@@ -1117,7 +1120,7 @@ function ActiveRunPanel() {
             当前测试数据读取失败，页面保留上一次事实。
           </p>
         )}
-        <p className="empty-state">当前没有正在执行的 Run。提交人工请求后，这里会自动轮询更新。</p>
+        <p className="empty-state">当前没有正在执行的测试。提交人工请求后，这里会自动轮询更新。</p>
       </section>
     );
   }
@@ -1180,7 +1183,7 @@ function ActiveRunPanel() {
                   key={`${activity.at}-${index}`}
                 >
                   <time>{formatDate(activity.at)}</time>
-                  <span>{activity.message}</span>
+                  <span>{displayUserTerms(activity.message)}</span>
                 </div>
               ))}
             </div>
@@ -1189,7 +1192,7 @@ function ActiveRunPanel() {
         <div>
           <h3>已产生文件</h3>
           {current.files.length === 0 ? (
-            <p className="muted">尚未产生 Run 工件</p>
+            <p className="muted">尚未产生测试记录文件</p>
           ) : (
             <div className="file-list">
               {current.files.map((file) => (
@@ -1220,7 +1223,7 @@ function RunSummaryTable({
       <table className="run-table">
         <thead>
           <tr>
-            <th>Run</th>
+            <th>测试记录</th>
             <th>结果</th>
             <th>阶段/状态</th>
             <th>target</th>
@@ -1324,7 +1327,7 @@ function RunDetailPanel({
           </dd>
         </div>
       </dl>
-      <h4>Run 工件</h4>
+      <h4>测试过程记录</h4>
       <div className="artifact-grid">
         {artifactNames.map((name) => (
           <details className="artifact-card" key={name}>
@@ -1488,13 +1491,13 @@ function dependencyStatusLabel(
 function roleLabel(role: NonNullable<OperationsDashboardResponse['activeRun']>['role']): string {
   switch (role) {
     case 'main-a':
-      return 'Main · 规划';
+      return '制定测试计划';
     case 'runner':
-      return 'Runner';
+      return '执行测试';
     case 'reviewer':
-      return 'Reviewer';
+      return '复核测试结果';
     case 'main-b':
-      return 'Main · 最终汇总';
+      return '整理测试报告';
     default:
       return '—';
   }

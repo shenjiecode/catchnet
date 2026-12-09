@@ -71,7 +71,7 @@ function AttentionList({ workspace }: { workspace: WorkspaceResponse }) {
                     {
                       {
                         harness: '系统记录',
-                        reviewer: 'Reviewer 审核',
+                        reviewer: '复核测试结果',
                         administrator: '管理员操作',
                         'historical-unknown': '历史记录，具体分类未知',
                       }[item.diagnostic.source]

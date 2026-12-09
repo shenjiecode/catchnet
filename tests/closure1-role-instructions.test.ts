@@ -8,6 +8,7 @@ import { afterEach, describe, it } from 'vitest';
 
 import {
   createRoleInstructionLoader,
+  COMMUNICATION_SKILL_IDS,
   RoleInstructionError,
 } from '../src/server/runs/role-instructions.js';
 import type { AgentSessionKind } from '../src/server/runs/types.js';
@@ -16,10 +17,10 @@ const cleanup: Array<() => Promise<void>> = [];
 const sourceDirectory = resolve('resources/agent-roles');
 
 const expectedByKind: Record<AgentSessionKind, string[]> = {
-  'main-planning': ['common', 'main-planning', 'code-understanding'],
-  'runner-execution': ['common', 'runner-execution'],
-  'reviewer-audit': ['common', 'reviewer-audit'],
-  'main-finalization': ['common', 'main-finalization'],
+  'main-planning': ['common', 'main-planning', 'code-understanding', ...COMMUNICATION_SKILL_IDS],
+  'runner-execution': ['common', 'runner-execution', ...COMMUNICATION_SKILL_IDS],
+  'reviewer-audit': ['common', 'reviewer-audit', ...COMMUNICATION_SKILL_IDS],
+  'main-finalization': ['common', 'main-finalization', ...COMMUNICATION_SKILL_IDS],
 };
 
 afterEach(async () => {
@@ -117,7 +118,7 @@ describe('Closure 1 built-in role instructions', () => {
     assert.doesNotMatch(loaded.content, /AMBIENT_MARKER_MUST_NOT_LOAD/);
     assert.deepEqual(
       loaded.versions.map((item) => item.id),
-      ['common', 'main-planning', 'code-understanding'],
+      ['common', 'main-planning', 'code-understanding', ...COMMUNICATION_SKILL_IDS],
     );
   });
 

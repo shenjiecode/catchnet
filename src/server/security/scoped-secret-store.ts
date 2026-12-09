@@ -22,7 +22,12 @@ const PROJECT_ID_PATTERN =
 export type DeploymentSecretKey = (typeof DEPLOYMENT_KEYS)[number];
 export type ProjectSecretKey = (typeof PROJECT_KEYS)[number];
 export type ResourceSecretKey = (typeof RESOURCE_KEYS)[number];
-export type ResourceSecretScope = 'github-credential' | 'execution-server' | 'project-file';
+export type ResourceSecretScope =
+  | 'github-credential'
+  | 'execution-server'
+  | 'project-file'
+  | 'preparation-attachments'
+  | 'assistant-attachments';
 
 export interface BoundSecretStore<K extends string> {
   isAvailable(): boolean;

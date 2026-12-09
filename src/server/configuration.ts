@@ -70,6 +70,11 @@ class SqliteConfigurationStore implements ConfigurationStore {
         primary?.baseUrl ?? readProviderBaseUrl(patch.providerBaseUrl, current.providerBaseUrl),
       modelProviders,
       agents: {
+        assistant: readAgent(
+          agents?.assistant,
+          current.agents.assistant ?? { model: '', thinking: 'max' },
+          'agents.assistant',
+        ),
         main: readAgent(agents?.main, current.agents.main, 'agents.main'),
         runner: readAgent(agents?.runner, current.agents.runner, 'agents.runner'),
         reviewer: readAgent(agents?.reviewer, current.agents.reviewer, 'agents.reviewer'),
@@ -148,15 +153,28 @@ class SqliteConfigurationStore implements ConfigurationStore {
   }
 
   private write(key: string, value: unknown): void {
-    this.database
-      .prepare(
-        `INSERT INTO app_config (key, value, updated_at)
+    this.database.transaction(() => {
+      this.database
+        .prepare(
+          `INSERT INTO app_config (key, value, updated_at)
          VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            value = excluded.value,
            updated_at = excluded.updated_at`,
-      )
-      .run(key, JSON.stringify(value), new Date().toISOString());
+        )
+        .run(key, JSON.stringify(value), new Date().toISOString());
+      if (
+        key === HARNESS_KEY &&
+        this.database.prepare("SELECT 1 FROM sqlite_master WHERE name='system_metadata'").get()
+      ) {
+        const at = new Date().toISOString();
+        this.database
+          .prepare(
+            "INSERT INTO system_metadata(key,value,created_at,updated_at) VALUES('assistant.configuration-revision','1',?,?) ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),updated_at=excluded.updated_at",
+          )
+          .run(at, at);
+      }
+    })();
   }
 }
 
@@ -219,6 +237,7 @@ function normalizeHarness(
     providerBaseUrl: '',
     modelProviders: [],
     agents: {
+      assistant: { model: '', thinking: 'max' },
       main: { model: '', thinking: 'low' },
       runner: { model: '', thinking: 'off' },
       reviewer: { model: '', thinking: 'low' },
@@ -245,6 +264,7 @@ function normalizeHarness(
     providerBaseUrl: primary?.baseUrl ?? providerBaseUrl,
     modelProviders,
     agents: {
+      assistant: normalizeAgent(agents.assistant, defaults.agents.assistant!),
       main: normalizeAgent(agents.main, defaults.agents.main),
       runner: normalizeAgent(agents.runner, defaults.agents.runner),
       reviewer: normalizeAgent(agents.reviewer, defaults.agents.reviewer),

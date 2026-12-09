@@ -29,6 +29,7 @@ it('generates an isolated draft from a fixed commit and never saves or starts a 
     agents: {
       ...deployment.getHarness().agents,
       main: { ...deployment.getHarness().agents.main, thinking: 'high' },
+      assistant: { model: 'synthetic-assistant', thinking: 'max' },
     },
   });
   let saved = 0;
@@ -63,14 +64,18 @@ it('generates an isolated draft from a fixed commit and never saves or starts a 
     deployment,
     configuration,
     resources,
-    secrets: createScopedSecretStore(database, 'test-key'),
+    secrets: {
+      ...createScopedSecretStore(database, 'test-key'),
+      project: () => ({ get: () => undefined }),
+    } as never,
     repoRoot: '/repos',
     loadSource: async () => ({ repository, commit }),
     sessions: {
       async create(input) {
-        assert.equal(input.role, 'main-a');
-        assert.equal(input.thinkingPolicy, 'highest');
-        assert.equal(input.config.thinking, deployment.getHarness().agents.main.thinking);
+        assert.equal(input.role, 'assistant-project');
+        assert.equal(input.sessionKind, 'assistant-project');
+        assert.equal(input.thinkingPolicy, undefined);
+        assert.equal(input.config.thinking, deployment.getHarness().agents.assistant!.thinking);
         input.onThinkingResolved?.('high');
         assert.equal(deployment.getHarness().agents.main.thinking, 'high');
         assert.deepEqual(input.toolNames, [
@@ -78,6 +83,10 @@ it('generates an isolated draft from a fixed commit and never saves or starts a 
           'submit_environment_definition',
           'list_project_files',
           'report_missing_inputs',
+          'ask_preparation_questions',
+          'submit_preparation_summary',
+          'read_preparation_attachment',
+          'propose_assistant_settings',
         ]);
         assert.ok(input.userMessage.includes('seed.sql'));
         return {
@@ -93,7 +102,7 @@ it('generates an isolated draft from a fixed commit and never saves or starts a 
             assert.deepEqual(JSON.parse((listing.content[0] as { text: string }).text).entries, [
               'src/main.js',
             ]);
-            const read = input.customTools[0];
+            const read = input.customTools.find((tool) => tool.name === 'read_project_file')!;
             await read.execute(
               'read',
               { path: 'package.json' },
@@ -104,32 +113,34 @@ it('generates an isolated draft from a fixed commit and never saves or starts a 
             await assert.rejects(() =>
               read.execute('read', { path: '.git/config' }, input.signal, undefined, {} as never),
             );
-            await input.customTools[1].execute(
-              'submit',
-              {
-                definition: {
-                  summary: 'fixture',
-                  preparation: preparationFixture,
-                  files: [
-                    {
-                      path: '.catchnet-generated/compose.yml',
-                      content:
-                        'services:\n  app:\n    image: node:24\n  tools:\n    image: node:24',
+            await input.customTools
+              .find((tool) => tool.name === 'submit_environment_definition')!
+              .execute(
+                'submit',
+                {
+                  definition: {
+                    summary: 'fixture',
+                    preparation: preparationFixture,
+                    files: [
+                      {
+                        path: '.catchnet-generated/compose.yml',
+                        content:
+                          'services:\n  app:\n    image: node:24\n  tools:\n    image: node:24',
+                      },
+                    ],
+                    runtime: {
+                      servicePort: 3000,
+                      composeFile: '.catchnet-generated/compose.yml',
+                      composeServices: ['app', 'tools'],
+                      applicationService: 'app',
+                      commandService: 'tools',
                     },
-                  ],
-                  runtime: {
-                    servicePort: 3000,
-                    composeFile: '.catchnet-generated/compose.yml',
-                    composeServices: ['app', 'tools'],
-                    applicationService: 'app',
-                    commandService: 'tools',
                   },
                 },
-              },
-              input.signal,
-              undefined,
-              {} as never,
-            );
+                input.signal,
+                undefined,
+                {} as never,
+              );
           },
           dispose() {
             disposed++;
@@ -167,7 +178,14 @@ it('cancels source preparation and does not start a model session afterwards', a
   let models = 0;
   const generation = createEnvironmentGenerationService({
     database,
-    deployment: { getHarness: () => ({ agents: { main: { model: 'fixture' } } }) } as never,
+    deployment: {
+      getHarness: () => ({
+        agents: {
+          main: { model: 'fixture' },
+          assistant: { model: 'synthetic-assistant', thinking: 'max' },
+        },
+      }),
+    } as never,
     configuration: { get: () => ({}) } as never,
     resources: { listProjectFiles: () => [] } as never,
     secrets: {} as never,
@@ -258,6 +276,15 @@ it('persists missing inputs and draft decisions, carries manual runtime and fail
       assert.equal(service.current(f.project.projectId)?.status, 'needs_input'),
     );
     assert.deepEqual(calls[0].currentConfiguration, {
+      language: 'zh-CN',
+      scenarioBranch: 'scenario-testing',
+      scenarioMode: 'review-all',
+      scenarioLabels: [],
+      triggerOnCommit: false,
+      pollIntervalSeconds: 300,
+      cron: '',
+      scheduleIntervalSeconds: 0,
+      baseUrl: '',
       runtimeMode: 'managed',
       startType: 'compose',
       executionDockerfile: '',

@@ -46,7 +46,7 @@ export function ProjectRunsPage({ projectId }: { projectId: string }) {
       <div className="page-body">
         <div className="record-filters" aria-label="测试记录筛选">
           <label>
-            <span>Run ID、commit 或要求</span>
+            <span>测试编号、版本或要求</span>
             <input value={query} onChange={(event) => setQuery(event.target.value)} />
           </label>
           <label>
