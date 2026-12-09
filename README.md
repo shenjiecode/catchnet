@@ -1,61 +1,107 @@
-# LuoWang
+<p align="center">
+  <img src="public/brand/logo-color.png" alt="Catchnet" width="160" />
+</p>
 
-罗网（LuoWang）是一个独立部署的 AI 场景测试 Harness。它读取目标项目的需求、代码变化和已有场景，规划测试、执行浏览器或命令操作，由独立 Reviewer 审核证据，再把正式场景、报告与确认的 Bug 归档到 GitHub。
+# Catchnet
 
-一个管理员可以管理多个项目；同一部署一次只执行一个 Run。只连接可信仓库和非生产环境，不用于生产数据测试，也不自动修复目标项目代码。
+English | [简体中文](README.zh.md)
 
-当前代码版本为 0.7.1；实际已发布版本与 tag 以 [GitHub Releases](https://github.com/cynos-ai/luowang/releases) 为准。
+**Catchnet (罗网)** is a self-hosted **AI scenario testing harness** built around one principle: **trust audited execution evidence, not agent self-reports**.
 
-- [项目如何工作](#项目如何工作)
-- [部署与启动](#部署与启动)
-- [第一次使用](#第一次使用)
-- [旧实例升级](#旧实例升级)
-- [开发与验收](#开发与验收)
-- [运维与安全](#运维与安全)
-- [版本迭代](#版本迭代)
-- [许可证](#许可证)
+It reads project requirements, Git diffs, and existing scenarios, plans targeted tests, drives real browsers or CLI commands inside pinned execution environments, and requires an **independent vision-capable Reviewer** to verify screenshots and traces before archiving scenarios, reports, and confirmed bugs back to GitHub.
 
-## 项目如何工作
+### Why Catchnet
 
-正常 Run 使用 Main、Runner、Reviewer 三组 Agent 配置，创建四个隔离 Session：Main · 规划 → Runner → Reviewer → Main · 最终汇总。阶段默认 thinking 为 low、off、low、off。角色只通过受控工件交接，Runner 的自述不能代替执行证据。
+- **4-Session Separation (Zero Self-Grading)**: Every normal Run isolates four sessions — **Main (Plan) → Runner (Execute) → Vision Reviewer (Audit) → Main (Finalize)** — passing only immutable, controlled artifacts. A Runner's narrative never counts as proof.
+- **Local-First Evidence Storage**: Immutable screenshots and traces work out of the box on local storage with zero cloud setup; S3-compatible object storage is optional for long-term/remote retention.
+- **Unified Catchnet Assistant**: Guided floating side panel and workspace help connect model providers, configure test environments, and prepare projects without writing config boilerplate by hand ([Assistant Guide](docs/assistant.md)).
+- **Git-Native & Reproducible**: Every Run pins an immutable `target_commit` and execution Docker image, keeps scenarios and final Markdown reports in `docs/scenario-testing/` on the target repository's `scenario-testing` branch, and never mutates product code.
+- **Multi-Project Concurrency**: One administrator can manage multiple repositories with bounded cross-project concurrency (default `2`, configurable `1–8`) and strict per-project serialization.
 
-- 每个 Run 固定不可变的 `target_commit`，测试代码必须先进入目标仓库的 `scenario-testing` 分支。
-- Main 可以维护场景，但不能改产品代码；需审核的场景变更通过 PR 处理。
-- 场景与正式报告保存在目标仓库 `docs/scenario-testing/`；详细 Run 记录由罗网保存，截图等证据存入对象存储。
-- 配置和凭据按部署/项目划分。模型、浏览器、OSS 属于全局设置；仓库 Token、测试账号和清理配置属于项目。
-- 项目执行镜像按固定提交准备，Run 记录不可变镜像 ID。镜像隔离项目工具链，不会自动部署被测应用，也不是恶意代码安全沙箱。内置基础镜像只承诺 Node 环境，其他语言和依赖由目标提交中的 Dockerfile 提供。
+```text
+  GitHub Repo (pinned target_commit)
+        │
+        ▼
+  [1. Main · Plan] ──► controlled test plan ──► [2. Runner · Execute]
+                                                  (Playwright MCP / CLI in Docker)
+                                                         │
+                                                  immutable screenshots & traces
+                                                         ▼
+  [4. Main · Archive] ◄── audited verdict ◄── [3. Vision Reviewer · Audit]
+        │
+        ▼
+  GitHub `scenario-testing` branch (`docs/scenario-testing/scenarios & reports`)
+```
 
-## 部署与启动
+> Current version: **0.8.0** · [GitHub Releases](https://github.com/shenjiecode/catchnet/releases) · Licensed under **AGPL-3.0-only**. Use trusted repositories and non-production environments only.
 
-优先使用 Docker Compose。服务通过 Docker socket 调用 Engine，具有宿主机高权限；只应部署在可信环境，并限制服务及 socket 的访问范围。正式部署使用 HTTPS 或可信反向代理，并设置 `LUOWANG_ALLOWED_ORIGIN`。
+- [Quick start (Docker Compose)](#quick-start-docker-compose)
+- [How it works](#how-it-works)
+- [Getting started](#getting-started)
+- [Native development](#native-development)
+- [Development and validation](#development-and-validation)
+- [Operations and security](#operations-and-security)
+- [Versions](#versions)
+- [Name and migration](#name-and-migration)
+- [License](#license)
 
-### 新的空实例
+## Quick start (Docker Compose)
 
-**以下命令只用于初始化新的空数据卷。已有历史数据的实例先看[旧实例升级](#旧实例升级)，不要用空实例命令处理旧库。** 启动入口不会自动创建空库或迁移旧实例。
+Prefer Docker Compose. Local evidence storage is enabled automatically when object storage is not configured, so you only need Docker, an admin password, and a master key to get started.
+
+> **Security notice**: Catchnet accesses the Docker Engine via its socket and has substantial host privileges. Deploy in a trusted environment, restrict access to both service and socket, and place deployed instances behind HTTPS with `CATCHNET_ALLOWED_ORIGIN` set.
 
 ```bash
-# 替换示例值；不要将真实密码或主密钥提交到 Git。
-export LUOWANG_ADMIN_PASSWORD='replace-with-a-long-random-password'
-export LUOWANG_MASTER_KEY='replace-with-a-long-random-master-key'
-# Linux 主机若 Docker socket 不属于 root 组，设置 LUOWANG_DOCKER_GID：
-# stat -c '%g' /var/run/docker.sock
+# 1. Set secrets (replace with long random values; never commit real secrets)
+export CATCHNET_ADMIN_PASSWORD='replace-with-a-long-random-password'
+export CATCHNET_MASTER_KEY='replace-with-a-long-random-master-key'
+# On Linux, set CATCHNET_DOCKER_GID if /var/run/docker.sock is not owned by GID 0:
+# export CATCHNET_DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
 
+# 2. Build and initialize a new empty data volume
 docker compose build
-docker compose run --rm --no-deps luowang npm run db:migrate
-docker compose run --rm --no-deps luowang npm run db:multi-project -- backup /data/upgrade-backup
-docker compose run --rm --no-deps luowang npm run db:multi-project -- upgrade-empty /data/upgrade-backup
-docker compose run --rm --no-deps luowang npm run db:multi-project -- verify
+docker compose run --rm --no-deps catchnet npm run db:migrate
+docker compose run --rm --no-deps catchnet npm run db:multi-project -- backup /data/upgrade-backup
+docker compose run --rm --no-deps catchnet npm run db:multi-project -- upgrade-empty /data/upgrade-backup
+docker compose run --rm --no-deps catchnet npm run db:multi-project -- verify
+
+# 3. Start Catchnet and verify health
 docker compose up -d --build
 curl --fail http://127.0.0.1:3000/health
 ```
 
-控制台位于 <http://127.0.0.1:3000/>。Compose 只将宿主端口绑定到 `127.0.0.1`，数据保存在 `luowang-data` 卷；`docker compose down` 停止服务，不删除该卷。
+Open the console at <http://127.0.0.1:3000/>. Compose binds the host port to `127.0.0.1` and persists data in the `catchnet-data` volume (`docker compose down` preserves data).
 
-管理员密码仅用于空库初始化，不覆盖已有密码哈希。主密钥用于派生 Secret Store 密钥，两者的明文不会写入 SQLite。也可通过 `LUOWANG_ADMIN_PASSWORD_FILE` 和 `LUOWANG_MASTER_KEY_FILE` 使用 Docker Secret 文件；直接环境变量优先。妥善保留主密钥，恢复备份时需要同一密钥材料。
+- The administrator password initializes an empty database and does not overwrite an existing password hash. The master key derives Secret Store encryption keys; neither plaintext value is stored in SQLite. Docker Secret files are supported via `CATCHNET_ADMIN_PASSWORD_FILE` and `CATCHNET_MASTER_KEY_FILE`.
+- `CATCHNET_MAX_CONCURRENT_PROJECTS` defaults to `2` (integers `1–8`; invalid values prevent startup). Projects sharing test accounts or application databases still require operator-managed data isolation.
+- **Upgrading an existing instance?** Read [Existing instances & legacy migration](#name-and-migration) first — do not run `upgrade-empty` on a populated database.
 
-### 原生开发
+## How it works
 
-需要 Node.js 24 和 npm。`better-sqlite3` 没有匹配预编译包时，还需要 `python3`、`make` 和 `g++`。以下启动命令要求数据库已按上面的流程初始化或完成离线升级：
+A normal Run uses three test-role configurations (`Main`, `Runner`, `Reviewer`, plus an independent `Assistant` configuration for guided setup) and creates **four isolated sessions**: `Main · Plan → Runner → Reviewer → Main · Finalize`. Default thinking levels are `low`, `off`, `low`, and `off`.
+
+- Each Run pins an immutable `target_commit`. Test code must first enter the target repository's `scenario-testing` branch.
+- Main can maintain scenarios under `docs/scenario-testing/scenarios/`, but cannot change product code. Scenario changes requiring review go through pull requests.
+- Scenarios and final reports live under `docs/scenario-testing/` in the target repository. Catchnet retains detailed Run records in SQLite, while screenshots and traces default to immutable local evidence snapshots (or optional S3-compatible object storage).
+- Model, browser, and storage settings belong to the deployment. Repository tokens, test accounts, execution servers, and cleanup settings belong to individual projects.
+- Execution images are prepared from pinned commits, and Runs record immutable image IDs. Catchnet supports managed test applications, remote execution servers / Docker Compose, existing test environments, and repository-only testing. Images isolate toolchains; they are not a sandbox for malicious code.
+
+## Getting started
+
+1. Sign in and connect your Provider and **Catchnet Assistant** model, then use the floating assistant / side panel for guided setup. Independent global settings remain available for manual administration. Formal tests separately require Main, Runner, and an image-capable Reviewer, plus applicable browser/storage settings. See the [Catchnet Assistant guide](docs/assistant.md).
+2. Connect a trusted GitHub repository. Private repositories require a token that can read repository identity. New projects remain paused until explicitly enabled.
+3. Configure a non-production URL, execution server or Dockerfile (where needed), and paired test account / cleanup credentials.
+4. Prepare or rebuild the execution image, inspect readiness checks, and explicitly check and enable the project.
+5. If the `scenario-testing` branch does not exist, select and confirm a trusted source ref on the testing page. Otherwise, incorporate new changes or start a normal Run.
+6. Follow live execution progress on the testing page and audit verdicts, reports, visual evidence, and archive status in test history.
+
+The HTTP API requires an administrator session: `/api/account`, `/api/deployment`, `/api/deployment/secrets/:key`, and project-scoped `/api/projects/:projectId/...`. Secret APIs return configuration status and masked values only.
+
+## Native development
+
+Use Node.js 24 and npm. When `better-sqlite3` has no matching prebuilt binary, Linux requires `python3`, `make`, and `g++`. Windows requires Python 3 and Visual Studio 2022 Build Tools with the Desktop development with C++ workload (MSVC + Windows SDK). Re-run `npm ci` after installing them and verify SQLite with `npm run doctor`. An installation using `--ignore-scripts` is not a substitute for a working runtime.
+
+The following commands assume the database has already been initialized or upgraded:
 
 ```bash
 npm ci
@@ -64,82 +110,71 @@ npm run build
 npm start
 ```
 
-默认监听 `127.0.0.1:3000`，数据目录为 `/data`；本地可将 `LUOWANG_DATA_DIR` 设置为可写目录。`npm run dev` 同时启动 Vite 和开发服务器。`doctor` 核对 Node 版本和原生数据库依赖；不匹配时重新执行 `npm ci`，或改用 quality 容器。
+The default address is `127.0.0.1:3000`, and the default data directory is `/data` (override with `CATCHNET_DATA_DIR` for local development). `npm run dev` starts Vite and the Fastify development server concurrently.
 
-## 第一次使用
+## Development and validation
 
-1. 登录后，在“全局设置”配置 Provider 与 Main、Runner、Reviewer 模型，确认 Reviewer 支持图像输入；分别保存浏览器和对象存储配置，到“系统状态”检查连接。
-2. 在“项目”连接可信 GitHub 仓库。私有仓库须提供能读取仓库身份的 Token；新项目保持暂停。
-3. 在项目设置填写非生产 URL，按需指定仓库内的执行 Dockerfile。测试账号与密码、清理 URL 与清理 Token 分别成对配置。
-4. 点击“准备或重建镜像”，查看五项就绪原因；全部通过后点击“检查并启用”。保存配置或构建镜像不会自动启用项目，目标提交变化后需重新准备适用镜像。
-5. 场景分支不存在时，在“测试”页填写可信来源分支、tag 或提交，明确确认后提交来源并测试。分支已存在时可以纳入新变化，或提交普通 Run。
-6. 在“测试”页跟踪执行，在“测试记录”查看结论、报告、证据与归档状态。
-
-排查先看“运行准备”；共享依赖故障看“系统状态”，镜像失败查看 Dockerfile、Engine 和构建日志，队列失败查看错误及固定目标提交。普通 Run 不能替代首次建分支初始化。每个项目单独保存配置，Token 不回显，页面切换不会改变已排队请求的项目或目标。
-
-HTTP API 要求管理员会话：账号位于 `/api/account`，部署配置及 Secret 位于 `/api/deployment`、`/api/deployment/secrets/:key`，项目功能位于 `/api/projects/:projectId/...`。场景、报告、队列、Run 和证据请求必须带项目 ID；旧版无项目 ID 的业务 API 不兼容。Secret API 仅返回配置状态及掩码。
-
-## 旧实例升级
-
-从 v0.6.0 单项目实例升级时，必须先停服务，备份数据库、repo、report 和主密钥材料，并人工核对历史仓库归属。先在隔离副本验证升级和回退，再处理需要保留的持久实例。
-
-顺序为 `npm run db:multi-project -- inspect` → `backup <新目录>` → `upgrade-project <备份目录> <已审 fingerprint>` → `verify`；只有空实例才用 `upgrade-empty`。升级命令不会创建缺失数据库，也不会代替人工归属核对。恢复旧版本必须一起恢复数据库、repo、report 与对应主密钥，不能只回退数据库。
-
-使用过早期 v0.6.1 开发版多项目切换的实例，还需停服务执行 `npm run db:multi-project -- upgrade-index <新的备份目录>`，再 `verify` 后重启。命令先备份 SQLite，仅修复报告索引的项目内唯一键，不改写 Git 报告、Run 或 OSS 证据；首次从 v0.6.0 升级已包含此步骤。备份目录必须不存在；已完成时返回 `already_complete`。
-
-完整步骤、风险与历史证明见[多项目升级计划](docs/changes/luowang-multi-project/plan.md)。
-
-## 开发与验收
-
-### 固定构建环境
-
-Dockerfile 的 `quality`/`runtime` targets 固定 Node 镜像 digest 与 lockfile 对应的 Playwright Chromium。CI 与生产使用同一份浏览器，不依赖宿主机预装 Chromium。
+The Dockerfile's `quality` and `runtime` targets pin the Node image digest and use the lockfile's Playwright Chromium so CI and production share the exact same browser.
 
 ```bash
-docker build --target quality --tag luowang:quality .
-docker run --rm --init --ipc=host luowang:quality npm run test:e2e
-docker build --target runtime --tag luowang:runtime .
+docker build --target quality --tag catchnet:quality .
+docker run --rm --init --ipc=host catchnet:quality npm run test:e2e
+docker build --target runtime --tag catchnet:runtime .
 ```
 
-默认 Node、npm、Playwright 与 Debian 镜像源可通过 `NODE_IMAGE`、`NPM_REGISTRY`、`PLAYWRIGHT_DOWNLOAD_HOST`、`DEBIAN_MIRROR`、`DEBIAN_SECURITY_MIRROR` 构建参数覆盖，具体默认值见 [`Dockerfile`](./Dockerfile)。Compose 也支持其声明的镜像源变量；本地 `.env` 不得提交。不要另装宿主机 Chromium 代替镜像构建。
-
-### 检查命令与结论
+Override mirror defaults with `NODE_IMAGE`, `NPM_REGISTRY`, `PLAYWRIGHT_DOWNLOAD_HOST`, `DEBIAN_MIRROR`, and `DEBIAN_SECURITY_MIRROR` (see [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml)). Do not commit local `.env` files.
 
 ```bash
-npm run test:acceptance:preflight # 开发中的准备检查，不调用模型，不代表验收通过
-npm run test:acceptance:local     # 无外部凭据，真实 Pi SDK + 本地可控服务
-npm run test:acceptance:live      # 实时连通性检查 + 已完成真实 Run 的事实复核
-npm run test:acceptance:release   # 公共质量 + local + live
+npm run test:acceptance:preflight # Readiness inspection; no model calls or acceptance claim
+npm run test:acceptance:local     # Real Pi SDK with local controlled services; no external credentials
+npm run test:acceptance:live      # Connectivity checks and verification of completed real Runs
+npm run test:acceptance:release   # Public quality checks, local, and live
 ```
 
-`local` 使用临时 Git、SQLite、浏览器和模型协议服务，真实经过生产 Pi Session；本地 test double 只能证明 `local.status=passed`。`live` 缺少必需输入时为 blocked 并非零退出；live 未通过时 `release.status` 保持 blocked/failed。`npm run test:acceptance` 只是 local 的兼容别名，CI 不读取 live Secret。
+`local` uses temporary Git, SQLite, browser, and model-protocol services through production Pi sessions. Local test doubles can prove only `local.status=passed`. Missing live inputs produce a blocked status and a nonzero exit code. Until live passes, `release.status` remains blocked or failed. `npm run test:acceptance` is an alias for local acceptance; CI does not read live secrets.
 
-结果默认保存到 `.cynos/acceptance/<timestamp>-<mode>/`。预检仅读已有就绪结果并记录检查时间，不实时探测依赖，使用独立报告且不产生 AC 通过结论。正式 live 保留模型探测与 OSS 临时对象检查，但不重新执行已有 Run。每次检查使用新目录，旧失败记录不覆盖。已发布版本的验收也不能代替新部署的就绪检查。
+Reports default to `.cynos/acceptance/<timestamp>-<mode>/`. See the [release verification guide](docs/release-verification.md) for inputs, reruns, multi-project history checks, GitHub smoke tests, and browser preflight.
 
-输入、复核与重跑规则、多项目历史核验、独立 GitHub smoke 和浏览器预检见[发布复核操作说明](docs/release-verification.md)。0.7.1 的实施结果以[本版计划](docs/changes/luowang-v071-release-verification/plan.md)为准，未运行的 live/release 不算通过。
+## Operations and security
 
-## 运维与安全
+- Use non-production environments, synthetic data, and dedicated accounts. Keep secrets out of Git, logs, and reports; use Secret Store or Docker Secrets.
+- Project Run containers receive the current source copy without the Docker socket, Catchnet database, master key, other project directories, test account credentials, or cleanup tokens.
+- Startup reconciles leftover Run containers using the database's `instance_id` labels before recovering the queue. Image deletion requires matching instance, project, build, and target labels with no active references.
+- Verify ownership of unlabeled resources manually; do not run global `docker image prune` on a shared Docker Engine.
 
-- 测试仅使用非生产环境、合成数据和专用账号。Secret 不进入 Git、日志或报告；正式部署使用 Secret Store 或 Docker Secret。
-- 项目 Run 容器只接收当前源码副本，不挂载 Docker socket、罗网数据库、主密钥、其他项目目录，也不接收测试账号与清理 Token。
-- 启动时按数据库 `instance_id` 标签清理本实例遗留 Run 容器，再恢复队列。只尝试删除同实例、同项目、构建标签及目标标签一致且没有 ready/Run 引用的镜像；Docker 拒绝删除时保留。
-- 无标签的旧资源和构建缓存需人工确认归属。不要在共享 Engine 上执行全局 `docker image prune`。
-- 容量须按实际项目、构建和浏览器任务测量。历史约 4 GiB 测试机只验证隔离部署与回收，不代表支持配置，也没有在该机完成模型/浏览器联合 Run。
+`npm run ops:inventory` provides a read-only inventory of instance containers, image references, and candidate space. See the [operations guide](docs/operations.md) for backup, recovery, and drills.
 
-`npm run ops:inventory` 只读查看本实例容器、镜像引用及候选容量。备份恢复、资源盘点及演练见[运维说明](docs/operations.md)。
+## Versions
 
-## 版本迭代
+See [GitHub Releases](https://github.com/shenjiecode/catchnet/releases) for published versions.
 
-正式发布内容以 [GitHub Releases](https://github.com/cynos-ai/luowang/releases) 为准。
+| Version                                                              | Main changes                                                                                                                                                                                   | Notes                                                                            |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| **0.8.0**                                                            | Full Catchnet brand & bilingual docs, Unified Catchnet Assistant, optional local-first evidence storage, AI test environment preparation, execution servers, bounded multi-project concurrency | First public `Catchnet` release on `main` ([Assistant guide](docs/assistant.md)) |
+| [0.7.1](https://github.com/shenjiecode/catchnet/releases/tag/v0.7.1) | Release-checker regression, inexpensive preflight, evidence verification, documentation                                                                                                        | [Validation plan](docs/changes/luowang-v071-release-verification/plan.md)        |
+| [0.7.0](https://github.com/shenjiecode/catchnet/releases/tag/v0.7.0) | Console redesign with project configuration, preparation, tests, history, and scenarios                                                                                                        | Project isolation and production APIs                                            |
+| [0.6.2](https://github.com/shenjiecode/catchnet/releases/tag/v0.6.2) | Onboarding, runtime diagnosis, Docker inventory, frozen model evaluation                                                                                                                       | Deployment and troubleshooting improvements                                      |
+| [0.6.1](https://github.com/shenjiecode/catchnet/releases/tag/v0.6.1) | Multiple projects per administrator, execution images, offline upgrade                                                                                                                         | Offline DB upgrade required                                                      |
+| 0.6.0                                                                | Built-in code reading, pinned read receipts, plan references                                                                                                                                   | [Evidence](docs/changes/luowang-code-understanding/plan.md)                      |
 
-| 版本                                                             | 主要变化                                                                                           | 说明                                                                                                    |
-| ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 0.7.1                                                            | 发布检查器回归、廉价预检、证据复核规则与文档整理                                                   | [实施与验收记录](docs/changes/luowang-v071-release-verification/plan.md)                                |
-| [0.7.0](https://github.com/cynos-ai/luowang/releases/tag/v0.7.0) | 重构控制台：异常优先工作台、独立项目配置/准备/测试/记录/场景页面，系统状态与全局设置保持部署作用域 | 保持多项目归属与执行隔离，生产页面读取真实 API                                                          |
-| 0.6.2                                                            | 首次接入、运行环境诊断、Docker 资源盘点、冻结模型评测复核                                          | 改善部署与排障                                                                                          |
-| 0.6.1                                                            | 同一管理员管理多个项目、项目执行镜像与离线升级                                                     | 虽使用补丁版本号，仍有数据库/API 不兼容变化，必须离线升级                                               |
-| 0.6.0                                                            | 内置代码深读方法、固定版本读取回执与计划引用                                                       | 回执只证明材料返回过，不证明模型理解正确；[实施与验收](docs/changes/luowang-code-understanding/plan.md) |
+## Name and migration
 
-## 许可证
+The English name is **Catchnet**, the Chinese name remains **罗网**, and the repository is [`shenjiecode/catchnet`](https://github.com/shenjiecode/catchnet).
 
-GNU Affero General Public License v3.0-only（AGPL-3.0-only）。允许个人和商业使用、修改、分发和收费；分发衍生作品或通过网络向用户提供修改版时，须按 AGPL 提供完整对应源码并保留版权及许可证声明。详见 [`LICENSE`](./LICENSE)。
+<details>
+<summary>Existing instances &amp; legacy LuoWang (v0.6.x / v0.7.x) migration details</summary>
+
+Catchnet uses `CATCHNET_*` environment variables, `catchnet.db`, the `catchnet` Compose service, and the `catchnet-data` volume. Docker labels, report protocols, and Secret Store encryption domain identifiers changed from the old English name (`luowang`), with no legacy-name compatibility layer.
+
+Stop and back up legacy instances (database, master key, Run artifacts) before deploying Catchnet with a fresh volume and reconfiguring credentials. Renaming an old database file is insufficient because encrypted secrets use a different encryption domain.
+
+For historical v0.6.0 single-project to multi-project offline upgrades, stop the service, back up all artifacts, and run:
+`npm run db:multi-project -- inspect` → `backup <new-directory>` → `upgrade-project <backup-directory> <reviewed-fingerprint>` → `verify` (early v0.6.1 dev instances may also run `upgrade-index <new-backup-directory>`). See [the historical upgrade plan](docs/changes/luowang-multi-project/plan.md).
+
+Historical `docs/changes/luowang-*` paths and archived prototypes under `docs/archive/` retain their original names for traceability.
+
+</details>
+
+## License
+
+GNU Affero General Public License v3.0-only (`AGPL-3.0-only`). Personal and commercial use, modification, distribution, and charging fees are allowed. Distribution of covered derivatives and network access to modified versions require compliance with AGPL's corresponding-source and notice obligations. See [LICENSE](LICENSE).

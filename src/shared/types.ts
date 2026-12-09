@@ -4,7 +4,7 @@ export type DatabaseStatus = 'ok' | 'error';
 
 export interface HealthResponse {
   status: ServiceStatus;
-  service: 'luowang';
+  service: 'catchnet';
   version: string;
   database: DatabaseStatus;
   timestamp: string;
@@ -21,15 +21,29 @@ export interface ErrorResponse {
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface AgentConfig {
+  providerSourceId?: string;
   model: string;
   thinking: ThinkingLevel;
 }
 
+export interface ModelProviderSource {
+  id: string;
+  name: string;
+  provider: string;
+  baseUrl: string;
+  verifiedAt: string | null;
+  models: ProviderModelInfo[];
+}
+
 export interface HarnessConfig {
   language: string;
+  /** Legacy primary source fields retained for configuration compatibility. */
   provider: string;
   providerBaseUrl: string;
+  modelProviders: ModelProviderSource[];
   agents: {
+    /** Absent in pre-assistant configurations; never implicitly copied from Main. */
+    assistant?: AgentConfig;
     main: AgentConfig;
     runner: AgentConfig;
     reviewer: AgentConfig;
@@ -135,6 +149,8 @@ export interface ConnectivityCheck {
 export interface ProviderInfo {
   id: string;
   name: string;
+  /** Provider default API base URL from the Pi catalog, when known. */
+  baseUrl?: string;
 }
 
 export interface ProviderModelInfo {
@@ -198,6 +214,8 @@ export function screenshotInspectionLabel(
 }
 
 export interface EvidenceReference {
+  /** Absence denotes an existing cloud reference; never infer history from current settings. */
+  storage?: 'local' | 'oss';
   id: string;
   filename: string;
   objectKey: string;
@@ -296,6 +314,9 @@ export type RunPhase =
   | 'interrupted';
 
 export interface RunSummary {
+  telemetry?: RunTelemetry;
+  stopRequestedAt?: string | null;
+  stopReason?: 'user_requested' | null;
   runId: string;
   status: RunLifecycleStatus;
   phase: RunPhase;
@@ -325,6 +346,29 @@ export interface RunSummary {
 
 export interface RunDetail extends RunSummary {
   artifacts: Record<string, string>;
+}
+
+export interface ModelUsage {
+  provider: string;
+  model: string;
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+  sdkEstimatedCostUsd: number | null;
+  completeness?: 'complete' | 'partial';
+}
+
+export interface SessionUsageRecord {
+  thinking?: ThinkingLevel;
+  settled?: boolean;
+  sessionId: string;
+  kind: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  usage: ModelUsage | null;
+}
+
+export interface RunTelemetry {
+  stages: Array<{ phase: RunPhase; startedAt: string; finishedAt: string | null }>;
+  sessions: SessionUsageRecord[];
 }
 
 export interface RunActivity {
@@ -372,9 +416,24 @@ export interface OperationsArchiveView {
 
 export interface OperationsRunSummary extends RunSummary {
   archive: OperationsArchiveView | null;
+  execution: RunExecutionView | null;
   scenarioResults: ScenarioResultSummary[];
   confirmedBugs: ConfirmedBugSummary[];
   issues: OperationsIssueLink[];
+}
+
+export interface RunExecutionView {
+  locationId: string;
+  locationRevision: number;
+  serverName: string;
+  configRevision: number;
+  startType: 'single-container' | 'compose';
+  imageId: string | null;
+  scenarioPatchSha256: string | null;
+  baseUrl: string | null;
+  applicationService: string | null;
+  commandService: string | null;
+  cleanupState: 'planned' | 'created' | 'cleanup_pending' | 'unknown' | 'released';
 }
 
 export interface OperationsRunDetail extends OperationsRunSummary {
@@ -449,6 +508,10 @@ export interface OperationsCurrentResponse {
 }
 
 export interface OperationsQueueItem {
+  sourceRunId?: string | null;
+  configRevision?: number | null;
+  stopRequestedAt?: string | null;
+  stopReason?: 'user_requested' | null;
   queueId: number;
   requestId: string;
   trigger: RunTrigger;
@@ -567,7 +630,12 @@ export interface ConsoleRunReference {
   finishedAt: string | null;
 }
 
-export interface WorkspaceActiveRun extends ConsoleRunReference {
+export interface WorkspaceActiveRun extends Omit<ConsoleRunReference, 'runId'> {
+  telemetry?: RunTelemetry;
+  stageStartedAt?: string | null;
+  lastActivityAt?: string | null;
+  queueId: number;
+  runId: string | null;
   project: ConsoleProjectReference;
   role: 'main-a' | 'runner' | 'reviewer' | 'main-b' | null;
   stage: string;
@@ -575,12 +643,13 @@ export interface WorkspaceActiveRun extends ConsoleRunReference {
   progress: {
     completed: number;
     total: number;
-  };
+  } | null;
   updatedAt: string;
 }
 
 export interface WorkspaceQueueItem {
-  position: number;
+  projectPosition: number;
+  waitingReason: string;
   queueId: number;
   requestId: string;
   project: ConsoleProjectReference;
@@ -593,7 +662,7 @@ export interface WorkspaceQueueItem {
 export interface WorkspaceProjectSummary {
   project: ConsoleProjectReference;
   activity: 'running' | 'queued' | 'idle' | 'paused';
-  queuePosition: number | null;
+  projectQueuePosition: number | null;
   recentRun: ConsoleRunReference | null;
   readiness: ConsoleReadinessSnapshot;
   attentionCount: number;
@@ -622,6 +691,7 @@ export type ConsoleTarget =
   | { kind: 'system' };
 
 export interface WorkspaceAttentionItem {
+  diagnostic?: import('./run-diagnostics.js').RunDiagnostic;
   id: string;
   kind: WorkspaceAttentionKind;
   severity: 'warning' | 'error';
@@ -638,7 +708,8 @@ export interface WorkspaceRecentRun extends ConsoleRunReference {
 
 export interface WorkspaceResponse {
   fetchedAt: string;
-  activeRun: WorkspaceActiveRun | null;
+  activeRuns: WorkspaceActiveRun[];
+  capacity: { occupied: number; limit: number };
   queue: WorkspaceQueueItem[];
   projects: WorkspaceProjectSummary[];
   recentRuns: WorkspaceRecentRun[];
@@ -660,16 +731,24 @@ export interface SystemDependencyStatus {
   settingsSection: 'models' | 'browser' | 'object-storage';
 }
 
+export interface SystemCheckResponse {
+  /** Persisted snapshot after the check; unavailable capabilities keep their previous row. */
+  check: SystemDependencyStatus;
+  /** Live outcome of this check, including reasons that are not persisted. */
+  result: ConnectivityResult;
+}
+
 export interface SystemStatusResponse {
   fetchedAt: string;
   service: {
-    name: 'luowang';
+    name: 'catchnet';
     version: string;
     build: string | null;
   };
   database: DatabaseStatus;
   secretStore: 'available' | 'unavailable';
   scheduler: OperationsSchedulerStatus;
+  executionCapacity: { occupied: number; limit: number };
   dependencies: SystemDependencyStatus[];
   recovery: {
     guideId: 'multi-project-recovery';

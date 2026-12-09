@@ -8,14 +8,31 @@
   --lw-red: #e51c23;
   --lw-red-soft: #f6c9c5;
   --lw-green: #286956;
+  --lw-green-soft: color-mix(in srgb, var(--lw-green) 10%, var(--lw-paper));
   --lw-amber: #9a5b0b;
   --lw-focus: #e51c23;
+  --lw-assistant-width: 440px;
+  --lw-assistant-character-height: 176px;
+  --lw-assistant-character-width: 132px;
+  --lw-preparation-edge: color-mix(in srgb, var(--lw-ink) 19%, var(--lw-paper));
+  --lw-preparation-shadow: color-mix(in srgb, var(--lw-ink) 12%, var(--lw-paper));
+  --lw-preparation-accent-wash: color-mix(in srgb, var(--lw-red) 7%, var(--lw-paper));
   --lw-display: 'Arial Narrow', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --lw-body: Inter, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
   --lw-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   --lw-page-pad: clamp(20px, 3vw, 44px);
   --lw-panel-pad: clamp(18px, 2vw, 28px);
   --lw-gap: clamp(14px, 1.5vw, 22px);
+  --lw-stripe-on-dark: repeating-linear-gradient(
+    -16deg,
+    transparent 0 42px,
+    rgb(255 255 255 / 4%) 43px 45px
+  );
+  --lw-stripe-on-paper: repeating-linear-gradient(
+    -16deg,
+    transparent 0 16px,
+    rgb(7 7 7 / 12%) 17px 19px
+  );
   color: var(--lw-ink);
   background: var(--lw-canvas);
   font-family: var(--lw-body);
@@ -26,18 +43,14 @@
 html,
 body,
 #root {
-  min-width: 768px;
+  min-width: 0;
   min-height: 100%;
   margin: 0;
 }
 
 body {
   background-color: var(--lw-canvas);
-  background-image: repeating-linear-gradient(
-    -16deg,
-    transparent 0 42px,
-    rgb(255 255 255 / 4%) 43px 45px
-  );
+  background-image: var(--lw-stripe-on-dark);
 }
 
 button,

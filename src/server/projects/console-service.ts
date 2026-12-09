@@ -1,3 +1,4 @@
+import { diagnoseRun } from '../../shared/run-diagnostics.js';
 import type Database from 'better-sqlite3';
 
 import type {
@@ -6,6 +7,7 @@ import type {
   ConsoleReadinessSnapshot,
   ConsoleRunReference,
   OperationsSchedulerStatus,
+  SystemCheckResponse,
   SystemDependencyStatus,
   SystemResourcesResponse,
   SystemStatusResponse,
@@ -13,6 +15,7 @@ import type {
   WorkspaceProjectSummary,
   WorkspaceRecentRun,
   WorkspaceResponse,
+  WorkspaceActiveRun,
 } from '../../shared/types.js';
 import type { ProjectAutomationDispatcher } from '../automation/project-dispatcher.js';
 import { createTestRequestQueue, type TestRequestRecord } from '../automation/queue.js';
@@ -20,6 +23,7 @@ import type { ConnectivityRegistry } from '../connectivity.js';
 import { createProjectRunStore, type StoredRun } from '../runs/store.js';
 import type { ProjectResourceInventory } from './resource-inventory.js';
 import type { ProjectRecord, ProjectStore } from './store.js';
+import { MISSING_SCENARIO_BRANCH_MESSAGE } from '../repository/indexer.js';
 
 const READINESS_CHECKS = [
   ['repository', '仓库身份'],
@@ -32,14 +36,14 @@ const READINESS_CHECKS = [
 const SYSTEM_CHECKS = {
   provider: ['provider-model', '模型 Provider', 'models'],
   browser: ['playwright-mcp', '浏览器运行环境', 'browser'],
-  oss: ['oss', '对象存储', 'object-storage'],
+  oss: ['oss', '云端存证（可选）', 'object-storage'],
 } as const;
 
 export interface ProjectConsoleService {
   workspace(): Promise<WorkspaceResponse>;
   systemStatus(): SystemStatusResponse;
   resources(): Promise<SystemResourcesResponse>;
-  runSystemCheck(checkId: keyof typeof SYSTEM_CHECKS): Promise<SystemDependencyStatus>;
+  runSystemCheck(checkId: keyof typeof SYSTEM_CHECKS): Promise<SystemCheckResponse>;
 }
 
 export function createProjectConsoleService(input: {
@@ -75,14 +79,43 @@ export function createProjectConsoleService(input: {
           message: '队列暂时不可读',
         });
       }
-      let current: Awaited<ReturnType<ProjectAutomationDispatcher['currentRun']>> = null;
-      try {
-        current = await input.dispatcher.currentRun();
-      } catch {
-        partialErrors.push({
-          projectId: null,
-          code: 'ACTIVE_RUN_READ_FAILED',
-          message: '当前执行暂时不可读',
+      const running = queue.filter((item) => item.status === 'running');
+      const capacity = { occupied: running.length, limit: input.dispatcher.maxConcurrentProjects };
+      const activeRuns: WorkspaceActiveRun[] = [];
+      for (const item of running) {
+        const project = item.projectId ? projectById.get(item.projectId) : null;
+        if (!project) continue;
+        let run = null;
+        if (item.runId) {
+          try {
+            run = await input.dispatcher.getActiveRun(project.projectId, item.runId);
+            if (!run) throw new Error('当前测试记录暂不可用');
+          } catch {
+            partialErrors.push({
+              projectId: project.projectId,
+              code: 'ACTIVE_RUN_READ_FAILED',
+              message: '当前执行暂时不可读',
+            });
+          }
+        }
+        activeRuns.push({
+          queueId: item.queueId,
+          runId: item.runId,
+          project: projectReference(project),
+          status: run?.status ?? 'running',
+          phase: run?.phase ?? 'preparing',
+          result: run?.result ?? null,
+          targetCommit: run?.targetCommit ?? item.resolvedTargetCommit,
+          startedAt: run?.startedAt ?? item.claimedAt ?? item.createdAt,
+          finishedAt: run?.finishedAt ?? null,
+          role: run ? roleFor(run.phase) : null,
+          stage: run?.phase ?? (item.runId ? '执行状态暂时不可读' : '准备目标'),
+          currentScenario: run?.currentScenario ?? null,
+          progress: run?.scenarioProgress ?? null,
+          updatedAt: run?.updatedAt ?? item.updatedAt,
+          telemetry: run?.telemetry,
+          stageStartedAt: run?.telemetry?.stages.at(-1)?.startedAt ?? (run ? null : item.claimedAt),
+          lastActivityAt: run?.activities?.at(-1)?.at ?? run?.updatedAt ?? item.updatedAt,
         });
       }
       const recentRuns: WorkspaceRecentRun[] = [];
@@ -97,20 +130,17 @@ export function createProjectConsoleService(input: {
           const index = readIndex(input.database, project.projectId);
           const readiness = readReadiness(input.database, project.projectId);
           const queued = queue.filter((item) => item.projectId === project.projectId);
-          const queuePosition = queue.findIndex(
-            (item) => item.projectId === project.projectId && item.status === 'queued',
-          );
+          const queuePosition = queued.findIndex((item) => item.status === 'queued');
           const summary: WorkspaceProjectSummary = {
             project: projectReference(project),
-            activity:
-              current?.projectId === project.projectId
-                ? 'running'
-                : queued.length > 0
-                  ? 'queued'
-                  : project.status === 'paused'
-                    ? 'paused'
-                    : 'idle',
-            queuePosition: queuePosition < 0 ? null : queuePosition + 1,
+            activity: activeRuns.some((item) => item.project.projectId === project.projectId)
+              ? 'running'
+              : queued.length > 0
+                ? 'queued'
+                : project.status === 'paused'
+                  ? 'paused'
+                  : 'idle',
+            projectQueuePosition: queuePosition < 0 ? null : queuePosition + 1,
             recentRun: recent ? runReference(recent) : null,
             readiness,
             attentionCount: 0,
@@ -133,7 +163,7 @@ export function createProjectConsoleService(input: {
           summaries.push({
             project: projectReference(project),
             activity: project.status === 'paused' ? 'paused' : 'idle',
-            queuePosition: null,
+            projectQueuePosition: null,
             recentRun: null,
             readiness: notCheckedReadiness(),
             attentionCount: 1,
@@ -145,35 +175,41 @@ export function createProjectConsoleService(input: {
         }
       }
       addBackgroundAttention(input.database, attention, projectById);
-      const activeProject = current ? projectById.get(current.projectId) : undefined;
       return {
         fetchedAt,
-        activeRun:
-          current && activeProject
-            ? {
-                runId: current.run.runId,
-                status: current.run.status,
-                phase: current.run.phase,
-                result: current.run.result,
-                targetCommit: current.run.targetCommit,
-                startedAt: current.run.startedAt,
-                finishedAt: current.run.finishedAt,
-                project: projectReference(activeProject),
-                role: roleFor(current.run.phase),
-                stage: current.run.phase,
-                currentScenario: current.run.currentScenario ?? null,
-                progress: current.run.scenarioProgress ?? { completed: 0, total: 0 },
-                updatedAt: current.run.updatedAt ?? current.run.startedAt,
-              }
-            : null,
-        queue: queue.flatMap((item, index) => {
+        activeRuns,
+        capacity,
+        queue: queue.flatMap((item) => {
           if (!item.projectId) return [];
           const project = projectById.get(item.projectId);
           if (!project || !['queued', 'running', 'waiting_archive'].includes(item.status))
             return [];
           return [
             {
-              position: index + 1,
+              projectPosition: queue.filter(
+                (other) => other.projectId === item.projectId && other.queueId <= item.queueId,
+              ).length,
+              waitingReason:
+                item.status === 'running'
+                  ? '正在执行'
+                  : item.status === 'waiting_archive'
+                    ? '等待归档'
+                    : project.status === 'paused'
+                      ? '项目已暂停'
+                      : queue.some(
+                            (other) =>
+                              other.projectId === item.projectId &&
+                              other.status === 'waiting_archive',
+                          )
+                        ? '本项目等待归档'
+                        : queue.some(
+                              (other) =>
+                                other.projectId === item.projectId && other.status === 'running',
+                            )
+                          ? '本项目正在执行'
+                          : capacity.occupied >= capacity.limit
+                            ? '全局执行名额已满'
+                            : '等待调度',
               queueId: item.queueId,
               requestId: item.requestId,
               project: projectReference(project),
@@ -198,12 +234,20 @@ export function createProjectConsoleService(input: {
     systemStatus() {
       return {
         fetchedAt: now(),
-        service: { name: 'luowang', version: input.version, build: input.build ?? null },
+        service: { name: 'catchnet', version: input.version, build: input.build ?? null },
         database: input.databaseHealthy() ? 'ok' : 'error',
         secretStore: safeSecretStoreAvailable(input.secretStoreAvailable)
           ? 'available'
           : 'unavailable',
         scheduler: input.schedulerStatus(),
+        executionCapacity: {
+          occupied: (
+            input.database
+              .prepare("SELECT count(*) AS count FROM test_request_queue WHERE status = 'running'")
+              .get() as { count: number }
+          ).count,
+          limit: input.dispatcher.maxConcurrentProjects,
+        },
         dependencies: (Object.keys(SYSTEM_CHECKS) as Array<keyof typeof SYSTEM_CHECKS>).map((id) =>
           readSystemDependency(input.database, id),
         ),
@@ -218,8 +262,8 @@ export function createProjectConsoleService(input: {
 
     async runSystemCheck(checkId) {
       const [registryId] = SYSTEM_CHECKS[checkId];
-      await input.connectivity.run(registryId);
-      return readSystemDependency(input.database, checkId);
+      const outcome = await input.connectivity.run(registryId);
+      return { check: readSystemDependency(input.database, checkId), result: outcome.result };
     },
   };
 }
@@ -330,47 +374,29 @@ function addProjectAttention(
       target: { kind: 'project-readiness', projectId: project.projectId },
     });
   }
-  if (run?.result === 'blocked') {
-    items.push({
-      id: `blocked:${project.projectId}:${run.runId}`,
-      kind: 'blocked_run',
-      severity: 'warning',
-      title: '测试被阻塞',
-      detail: run.runId,
-      occurredAt: run.finishedAt,
-      project: reference,
-      target: { kind: 'run', projectId: project.projectId, runId: run.runId },
-    });
-  }
-  if (
-    run?.activities.some(
-      (activity) =>
-        activity.code === 'test_data_cleanup_failed' ||
-        activity.code === 'test_data_cleanup_record_failed',
-    )
-  ) {
-    items.push({
-      id: `cleanup:${project.projectId}:${run.runId}`,
-      kind: 'cleanup_failed',
-      severity: 'warning',
-      title: '测试数据清理需要处理',
-      detail: run.runId,
-      occurredAt: run.updatedAt,
-      project: reference,
-      target: { kind: 'run', projectId: project.projectId, runId: run.runId },
-    });
-  }
-  if (run && ['failed', 'partial'].includes(run.archiveStatus)) {
-    items.push({
-      id: `archive:${project.projectId}:${run.runId}`,
-      kind: 'archive_failed',
-      severity: 'error',
-      title: '归档需要处理',
-      detail: run.runId,
-      occurredAt: run.updatedAt,
-      project: reference,
-      target: { kind: 'run', projectId: project.projectId, runId: run.runId },
-    });
+  if (run) {
+    const diagnostics = diagnoseRun({ ...run, archive: run });
+    const presentations = [
+      ['verification-gap', 'blocked', 'blocked_run', '测试被阻塞', 'warning'],
+      ['cleanup', 'cleanup', 'cleanup_failed', '测试数据清理需要处理', 'warning'],
+      ['archive', 'archive', 'archive_failed', '归档需要处理', 'error'],
+    ] as const;
+    for (const [diagnosticKind, prefix, kind, title, severity] of presentations) {
+      const matching = diagnostics.filter((item) => item.kind === diagnosticKind);
+      for (const [index, diagnostic] of matching.entries()) {
+        items.push({
+          id: `${prefix}:${project.projectId}:${run.runId}:${index}`,
+          kind,
+          severity,
+          title,
+          detail: `${run.runId}：${diagnostic.message}`,
+          occurredAt: diagnostic.lastObservedAt,
+          diagnostic,
+          project: reference,
+          target: { kind: 'run', projectId: project.projectId, runId: run.runId },
+        });
+      }
+    }
   }
   if (run?.scenarioStatus === 'pull_request' && run.scenarioPrUrl) {
     items.push({
@@ -405,19 +431,23 @@ function addBackgroundAttention(
 ): void {
   const rows = database
     .prepare(
-      `SELECT project_id, updated_at FROM project_automation_state
+      `SELECT project_id, key, value, updated_at FROM project_automation_state
        WHERE key IN ('scheduler.last-error', 'scheduler.index-error')`,
     )
-    .all() as Array<{ project_id: string; updated_at: string }>;
+    .all() as Array<{ project_id: string; key: string; value: string; updated_at: string }>;
   for (const row of rows) {
     const project = projects.get(row.project_id);
     if (!project) continue;
+    if (row.key === 'scheduler.index-error' && row.value === MISSING_SCENARIO_BRANCH_MESSAGE) {
+      continue;
+    }
+    const indexFailure = row.key === 'scheduler.index-error';
     items.push({
       id: `background:${row.project_id}:${row.updated_at}`,
       kind: 'background_error',
       severity: 'warning',
-      title: '项目后台任务失败',
-      detail: project.displayName,
+      title: indexFailure ? '场景资料同步失败' : '自动检查失败',
+      detail: indexFailure ? '未能同步项目的场景与报告。' : '未能检查仓库中的新变化。',
       occurredAt: row.updated_at,
       project: projectReference(project),
       target: { kind: 'project-overview', projectId: project.projectId },

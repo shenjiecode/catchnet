@@ -23,11 +23,17 @@ export interface TestRequestInput {
 }
 
 export interface TestRequestRecord {
+  sourceRunId?: string | null;
+  stopRequestedAt?: string | null;
+  stopReason?: 'user_requested' | null;
   queueId: number;
   projectId: string | null;
   configRevision: number | null;
   githubRepositoryId: string | null;
   configSnapshotJson: string | null;
+  executionLocationId: string | null;
+  executionLocationRevision: number | null;
+  managedFilesSnapshotJson: string | null;
   requestId: string;
   trigger: RunTrigger;
   triggerSources: RunTrigger[];
@@ -61,6 +67,8 @@ export interface QueueCompletion {
 }
 
 export interface TestRequestQueue {
+  enqueueFollowup(sourceRunId: string, idempotencyKey: string, request: string): TestRequestRecord;
+  requestStop(queueId: number): TestRequestRecord;
   enqueue(input: TestRequestInput): TestRequestRecord;
   claimNext(): TestRequestRecord | null;
   markPrepared(queueId: number, commit: string, mode: PreparedMergeMode): TestRequestRecord;
@@ -101,6 +109,13 @@ const URL_LIKE_SOURCE =
   /(?:^|@)(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)(?:\/|$)|^[^/@\s]+@[^/\s]+\.[A-Za-z]{2,}(?:\/|$)/i;
 const AUTOMATIC_TRIGGERS: readonly RunTrigger[] = ['git', 'schedule'];
 
+// All queue handles on this single-instance database share the same startup limit.
+const projectLimits = new WeakMap<Database.Database, number>();
+export function configureProjectQueueConcurrency(database: Database.Database, limit: number): void {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 8) throw new Error('项目并发上限无效');
+  projectLimits.set(database, limit);
+}
+
 export function createTestRequestQueue(
   database: Database.Database,
   options: { now?: () => string; requestId?: () => string } = {},
@@ -140,12 +155,53 @@ class SqliteTestRequestQueue implements TestRequestQueue {
     private readonly projectId: string | null,
   ) {}
 
+  enqueueFollowup(sourceRunId: string, idempotencyKey: string, request: string): TestRequestRecord {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sourceRunId))
+      throw new TestRequestQueueError('QUEUE_REQUEST_INVALID', '来源 Run ID 无效');
+    if (!this.projectId || !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey))
+      throw new TestRequestQueueError('QUEUE_REQUEST_INVALID', '关联重测需要项目归属和有效幂等键');
+    return this.database.transaction(() => {
+      const existing = this.database
+        .prepare(
+          'SELECT queue_id, source_run_id FROM test_request_queue WHERE project_id = ? AND retest_key = ?',
+        )
+        .get(this.projectId, idempotencyKey) as
+        { queue_id: number; source_run_id: string } | undefined;
+      if (existing) {
+        if (existing.source_run_id !== sourceRunId)
+          throw new TestRequestQueueError('QUEUE_REQUEST_INVALID', '幂等键已用于另一个来源 Run');
+        return this.get(existing.queue_id)!;
+      }
+      const owner = this.database
+        .prepare(
+          `SELECT 1 FROM test_request_queue WHERE project_id = ? AND run_id = ? AND status IN ('completed', 'failed', 'interrupted')
+        UNION ALL SELECT 1 FROM run_store_runs WHERE project_id = ? AND run_id = ?
+        UNION ALL SELECT 1 FROM interrupted_run_records WHERE project_id = ? AND run_id = ? LIMIT 1`,
+        )
+        .get(this.projectId, sourceRunId, this.projectId, sourceRunId, this.projectId, sourceRunId);
+      if (!owner)
+        throw new TestRequestQueueError('QUEUE_NOT_FOUND', '项目中不存在已结束的来源 Run');
+      const created = this.enqueue({
+        request,
+        trigger: 'manual',
+        requestKind: 'manual-current-head',
+      });
+      this.database
+        .prepare(
+          'UPDATE test_request_queue SET source_run_id = ?, retest_key = ? WHERE project_id = ? AND queue_id = ?',
+        )
+        .run(sourceRunId, idempotencyKey, this.projectId, created.queueId);
+      return this.get(created.queueId)!;
+    })();
+  }
+
   enqueue(input: TestRequestInput): TestRequestRecord {
     const normalized = normalizeInput(input);
     const timestamp = this.now();
     const requestId = normalizeRequestId(this.requestId());
     const transaction = this.database.transaction(() => {
       const context = this.projectId === null ? null : this.requireProjectContext();
+      const runtimeContext = context !== null && context.executionLocationId !== undefined;
       const tail = this.database
         .prepare(
           `SELECT * FROM test_request_queue
@@ -194,12 +250,12 @@ class SqliteTestRequestQueue implements TestRequestQueue {
       const result = this.database
         .prepare(
           `INSERT INTO test_request_queue
-           (request_id, ${context === null ? '' : 'project_id, config_revision, github_repository_id, config_snapshot_json, '}trigger, request, target_ref, request_kind, source_ref,
+           (request_id, ${context === null ? '' : `project_id, config_revision, github_repository_id, config_snapshot_json, ${runtimeContext ? 'execution_location_id, execution_location_revision, managed_files_snapshot_json, ' : ''}`}trigger, request, target_ref, request_kind, source_ref,
             prepared_merge_commit, prepared_merge_mode, resolved_target_commit,
             trigger_sources_json, request_ids_json, status, run_id, claimed_at,
             waiting_archive_at, completed_at, error_message, archive_status, progressed,
             created_at, updated_at, initialization)
-           VALUES (?, ${context === null ? '' : '?, ?, ?, ?, '}?, ?, NULL, ?, ?, NULL, NULL, NULL, ?, ?, 'queued', NULL, NULL, NULL, NULL,
+           VALUES (?, ${context === null ? '' : `?, ?, ?, ?, ${runtimeContext ? '?, ?, ?, ' : ''}`}?, ?, NULL, ?, ?, NULL, NULL, NULL, ?, ?, 'queued', NULL, NULL, NULL, NULL,
                    NULL, NULL, NULL, ?, ?, ?)`,
         )
         .run(
@@ -211,6 +267,13 @@ class SqliteTestRequestQueue implements TestRequestQueue {
                 context.configRevision,
                 context.githubRepositoryId,
                 context.snapshotJson,
+                ...(runtimeContext
+                  ? [
+                      context.executionLocationId,
+                      context.executionLocationRevision,
+                      context.managedFilesSnapshotJson,
+                    ]
+                  : []),
               ]),
           normalized.trigger,
           normalized.request,
@@ -233,6 +296,11 @@ class SqliteTestRequestQueue implements TestRequestQueue {
 
   claimNext(): TestRequestRecord | null {
     const timestamp = this.now();
+    const hasProjectScope = (
+      this.database.prepare('PRAGMA table_info(test_request_queue)').all() as Array<{
+        name: string;
+      }>
+    ).some((column) => column.name === 'project_id');
     const queueId = this.database.transaction(() => {
       if (this.projectId !== null) {
         const project = this.database
@@ -240,20 +308,33 @@ class SqliteTestRequestQueue implements TestRequestQueue {
           .get(this.projectId) as { status: string } | undefined;
         if (project?.status !== 'active') return null;
         const active = this.database
-          .prepare("SELECT 1 FROM test_request_queue WHERE status = 'running' LIMIT 1")
-          .get();
-        if (active) return null;
+          .prepare("SELECT count(*) AS count FROM test_request_queue WHERE status = 'running'")
+          .get() as { count: number };
+        if (active.count >= (projectLimits.get(this.database) ?? 2)) return null;
         const waiting = this.database
           .prepare(
-            "SELECT 1 FROM test_request_queue WHERE project_id = ? AND status = 'waiting_archive' LIMIT 1",
+            "SELECT 1 FROM test_request_queue WHERE project_id = ? AND status IN ('running', 'waiting_archive') LIMIT 1",
           )
           .get(this.projectId);
         if (waiting) return null;
+        if (
+          this.database
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_resource_ledger'",
+            )
+            .get() &&
+          this.database
+            .prepare(
+              "SELECT 1 FROM execution_resource_ledger WHERE project_id=? AND state <> 'released' AND queue_id IS NULL",
+            )
+            .get(this.projectId)
+        )
+          return null;
       }
       const row = this.database
         .prepare(
           `SELECT queue_id FROM test_request_queue
-           WHERE status = 'queued'${this.projectId === null ? '' : ' AND project_id = ?'}
+           WHERE status = 'queued'${this.projectId === null ? (hasProjectScope ? ' AND project_id IS NULL' : '') : ' AND project_id = ?'}
            ORDER BY queue_id ASC
            LIMIT 1`,
         )
@@ -352,6 +433,9 @@ class SqliteTestRequestQueue implements TestRequestQueue {
 
   requeue(queueId: number): TestRequestRecord {
     this.assertOwned(queueId);
+    if (this.require(queueId).stopRequestedAt) {
+      return this.fail(queueId, '管理员已停止请求；未恢复执行', 'interrupted');
+    }
     const timestamp = this.now();
     const result = this.database
       .prepare(
@@ -480,6 +564,24 @@ class SqliteTestRequestQueue implements TestRequestQueue {
     return this.require(queueId);
   }
 
+  requestStop(queueId: number): TestRequestRecord {
+    return this.database.transaction(() => {
+      const current = this.require(queueId);
+      if (current.stopRequestedAt || !['queued', 'running'].includes(current.status))
+        return current;
+      const at = this.now();
+      this.database
+        .prepare(
+          `UPDATE test_request_queue
+        SET stop_requested_at = ?, stop_reason = 'user_requested', updated_at = ?
+        WHERE queue_id = ? AND status IN ('queued', 'running') AND stop_requested_at IS NULL`,
+        )
+        .run(at, at, queueId);
+      if (current.status === 'queued') return this.fail(queueId, '管理员已取消排队', 'interrupted');
+      return this.require(queueId);
+    })();
+  }
+
   get(queueId: number): TestRequestRecord | null {
     const row = this.database
       .prepare(
@@ -537,11 +639,22 @@ class SqliteTestRequestQueue implements TestRequestQueue {
     configRevision: number;
     githubRepositoryId: string;
     snapshotJson: string;
+    executionLocationId?: string;
+    executionLocationRevision?: number;
+    managedFilesSnapshotJson?: string;
   } {
+    const runtimeSchema = Boolean(
+      this.database
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_resource_ledger'",
+        )
+        .get(),
+    );
     const row = this.database
       .prepare(
-        `SELECT p.status, p.config_revision, p.github_repository_id, c.value AS snapshot_json
+        `SELECT p.status, p.config_revision, p.github_repository_id, c.value AS snapshot_json${runtimeSchema ? ', s.server_id, s.revision AS server_revision' : ''}
          FROM projects p LEFT JOIN project_config c ON c.project_id = p.project_id
+         ${runtimeSchema ? 'LEFT JOIN project_resource_bindings b ON b.project_id = p.project_id LEFT JOIN execution_servers s ON s.server_id = b.execution_server_id' : ''}
          WHERE p.project_id = ?`,
       )
       .get(this.projectId) as
@@ -550,6 +663,8 @@ class SqliteTestRequestQueue implements TestRequestQueue {
           config_revision: number;
           github_repository_id: string;
           snapshot_json: string | null;
+          server_id: string | null;
+          server_revision: number | null;
         }
       | undefined;
     if (row?.status !== 'active') {
@@ -558,10 +673,25 @@ class SqliteTestRequestQueue implements TestRequestQueue {
     if (!row.snapshot_json) {
       throw new TestRequestQueueError('QUEUE_REQUEST_INVALID', '项目配置尚未完成');
     }
-    return {
+    const base = {
       configRevision: row.config_revision,
       githubRepositoryId: row.github_repository_id,
       snapshotJson: row.snapshot_json,
+    };
+    if (!runtimeSchema) return base;
+    const instance = this.database
+      .prepare("SELECT value FROM system_metadata WHERE key = 'instance_id'")
+      .get() as { value: string };
+    const files = this.database
+      .prepare(
+        'SELECT file_id AS id, revision, path, service_name AS serviceName FROM project_managed_files WHERE project_id = ? ORDER BY path',
+      )
+      .all(this.projectId);
+    return {
+      ...base,
+      executionLocationId: row.server_id ? `server:${row.server_id}` : `local:${instance.value}`,
+      executionLocationRevision: row.server_revision ?? 1,
+      managedFilesSnapshotJson: JSON.stringify(files),
     };
   }
 
@@ -573,11 +703,17 @@ class SqliteTestRequestQueue implements TestRequestQueue {
 }
 
 interface QueueRow {
+  source_run_id?: string | null;
+  stop_requested_at?: string | null;
+  stop_reason?: 'user_requested' | null;
   queue_id: number;
   project_id?: string | null;
   config_revision?: number | null;
   github_repository_id?: string | null;
   config_snapshot_json?: string | null;
+  execution_location_id?: string | null;
+  execution_location_revision?: number | null;
+  managed_files_snapshot_json?: string | null;
   request_id: string;
   trigger: string;
   request: string;
@@ -672,7 +808,7 @@ function normalizeSourceRef(value: string | null | undefined): string {
     !SOURCE_REF_PATTERN.test(normalized) ||
     normalized.includes('..') ||
     normalized.includes('@{') ||
-    normalized.startsWith('refs/luowang/') ||
+    normalized.startsWith('refs/catchnet/') ||
     normalized.startsWith('refs/remotes/') ||
     CREDENTIAL_LIKE_SOURCE.test(normalized) ||
     URL_LIKE_SOURCE.test(normalized) ||
@@ -729,11 +865,17 @@ function uniqueTriggers(values: RunTrigger[]): RunTrigger[] {
 
 function toRecord(row: QueueRow): TestRequestRecord {
   return {
+    sourceRunId: row.source_run_id ?? null,
+    stopRequestedAt: row.stop_requested_at ?? null,
+    stopReason: row.stop_reason ?? null,
     queueId: row.queue_id,
     projectId: row.project_id ?? null,
     configRevision: row.config_revision ?? null,
     githubRepositoryId: row.github_repository_id ?? null,
     configSnapshotJson: row.config_snapshot_json ?? null,
+    executionLocationId: row.execution_location_id ?? null,
+    executionLocationRevision: row.execution_location_revision ?? null,
+    managedFilesSnapshotJson: row.managed_files_snapshot_json ?? null,
     requestId: row.request_id,
     trigger: row.trigger as RunTrigger,
     triggerSources: uniqueTriggers(

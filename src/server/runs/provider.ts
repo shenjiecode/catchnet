@@ -1,14 +1,18 @@
 import type {
   ConnectivityResult,
   HarnessConfig,
+  ModelProviderSource,
   ProviderInfo,
   ProviderModelInfo,
   ThinkingLevel,
+  AgentConfig,
 } from '../../shared/types.js';
 import type { ConfigurationStore } from '../configuration.js';
 import type { SecretStore } from '../security/secret-store.js';
+import { getProviderApiKey } from '../security/provider-secrets.js';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
-import type { AgentRole } from './types.js';
+import type { SessionRole } from './types.js';
+import { assistantConfig } from '../../shared/assistant.js';
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
   'off',
@@ -23,10 +27,12 @@ const THINKING_LEVELS: readonly ThinkingLevel[] = [
 export type PiModel = NonNullable<ReturnType<ModelRuntime['getModel']>>;
 
 export interface ProviderAdapter {
-  getRuntime(): Promise<ModelRuntime>;
-  resolveModel(role: AgentRole): Promise<PiModel>;
+  getRuntime(role?: SessionRole, config?: AgentConfig): Promise<ModelRuntime>;
+  resolveModel(role: SessionRole, config?: AgentConfig): Promise<PiModel>;
   listModels(provider?: string): Promise<ProviderModelInfo[]>;
   listProviders?(): Promise<ProviderInfo[]>;
+  listSourceModels?(sourceId: string): Promise<ProviderModelInfo[]>;
+  verifySource?(sourceId: string, modelId: string): Promise<ProviderModelInfo[]>;
   checkConnectivity(): Promise<ConnectivityResult>;
 }
 
@@ -37,7 +43,10 @@ export class ProviderError extends Error {
     | 'MODEL_NOT_FOUND'
     | 'VISION_UNSUPPORTED'
     | 'THINKING_UNSUPPORTED'
-    | 'AUTHENTICATION_FAILED';
+    | 'AUTHENTICATION_FAILED'
+    | 'PROBE_MODEL_REQUIRED'
+    | 'MODEL_PROBE_FAILED'
+    | 'MODEL_PROBE_TIMEOUT';
 
   constructor(code: ProviderError['code'], message: string) {
     super(message);
@@ -54,55 +63,65 @@ export function createProviderAdapter(
 }
 
 class PiProviderAdapter implements ProviderAdapter {
-  private runtime: ModelRuntime | undefined;
-  private runtimeProvider: string | undefined;
-  private runtimeProviderBaseUrl: string | undefined;
+  private readonly sourceRuntimes = new Map<
+    string,
+    {
+      provider: string;
+      baseUrl: string;
+      runtime: ModelRuntime;
+      credentials: MemoryCredentialStore;
+    }
+  >();
   private catalogRuntime: ModelRuntime | undefined;
-  private readonly credentials = new MemoryCredentialStore();
 
   constructor(
     private readonly configuration: ConfigurationStore,
     private readonly secretStore: SecretStore,
   ) {}
 
-  async getRuntime(): Promise<ModelRuntime> {
+  async getRuntime(role?: SessionRole, config?: AgentConfig): Promise<ModelRuntime> {
     const harness = this.configuration.getHarness();
-    const provider = harness.provider.trim();
-    const providerBaseUrl = harness.providerBaseUrl.trim();
-    if (!provider) throw new ProviderError('PROVIDER_NOT_CONFIGURED', '模型 Provider 尚未配置');
-    if (this.runtimeProvider && this.runtimeProvider !== provider) {
-      await this.credentials.delete(this.runtimeProvider);
-    }
-    await this.syncCredential(provider);
-    if (
-      !this.runtime ||
-      this.runtimeProvider !== provider ||
-      this.runtimeProviderBaseUrl !== providerBaseUrl
-    ) {
-      const runtime = await this.createStaticRuntime(this.credentials);
+    const source = role
+      ? sourceForAgent(harness, (config ?? agentConfig(harness, role)).providerSourceId)
+      : primarySource(harness);
+    if (!source) throw new ProviderError('PROVIDER_NOT_CONFIGURED', '模型来源尚未配置');
+    return this.getRuntimeForSource(source);
+  }
+
+  private async getRuntimeForSource(source: ModelProviderSource): Promise<ModelRuntime> {
+    const provider = source.provider.trim();
+    const providerBaseUrl = source.baseUrl.trim();
+    let entry = this.sourceRuntimes.get(source.id);
+    if (!entry || entry.provider !== provider || entry.baseUrl !== providerBaseUrl) {
+      const credentials = new MemoryCredentialStore();
+      await this.syncCredential(credentials, provider, source.id);
+      const runtime = await this.createStaticRuntime(credentials);
       if (providerBaseUrl !== '') {
         if (!runtime.getProvider(provider)) {
           throw new ProviderError('PROVIDER_NOT_FOUND', `模型 Provider 不存在：${provider}`);
         }
         runtime.registerProvider(provider, { baseUrl: providerBaseUrl });
       }
-      this.runtime = runtime;
-      this.runtimeProvider = provider;
-      this.runtimeProviderBaseUrl = providerBaseUrl;
+      entry = { provider, baseUrl: providerBaseUrl, runtime, credentials };
+      this.sourceRuntimes.set(source.id, entry);
+    } else {
+      await this.syncCredential(entry.credentials, provider, source.id);
     }
-    return this.runtime;
+    return entry.runtime;
   }
 
-  async resolveModel(role: AgentRole): Promise<PiModel> {
+  async resolveModel(role: SessionRole, config?: AgentConfig): Promise<PiModel> {
     const harness = this.configuration.getHarness();
-    const provider = harness.provider.trim();
-    if (!provider) throw new ProviderError('PROVIDER_NOT_CONFIGURED', '模型 Provider 尚未配置');
-    const runtime = await this.getRuntime();
+    const agent = config ?? agentConfig(harness, role);
+    const source = sourceForAgent(harness, agent.providerSourceId);
+    if (!source) throw new ProviderError('PROVIDER_NOT_CONFIGURED', `${role} 模型来源尚未配置`);
+    const provider = source.provider.trim();
+    const runtime = await this.getRuntimeForSource(source);
     if (!runtime.getProvider(provider)) {
       throw new ProviderError('PROVIDER_NOT_FOUND', `模型 Provider 不存在：${provider}`);
     }
-    const model = this.resolveConfiguredModel(runtime, provider, harness, role);
-    if (!this.secretStore.get('providerApiKey')) {
+    const model = this.resolveConfiguredModel(runtime, provider, harness, role, agent);
+    if (!getProviderApiKey(this.secretStore, source.id)) {
       throw new ProviderError('AUTHENTICATION_FAILED', '模型 Provider API Key 尚未配置');
     }
     const auth = await runtime.checkAuth(provider);
@@ -113,14 +132,16 @@ class PiProviderAdapter implements ProviderAdapter {
   }
 
   async listModels(requestedProvider?: string): Promise<ProviderModelInfo[]> {
-    const configuredProvider = this.configuration.getHarness().provider.trim();
+    const configuredProvider =
+      primarySource(this.configuration.getHarness())?.provider.trim() ?? '';
     const provider = requestedProvider?.trim() || configuredProvider;
     if (!provider) return [];
     const runtime =
       provider === configuredProvider ? await this.getRuntime() : await this.getCatalogRuntime();
     if (!runtime.getProvider(provider)) return [];
     const auth =
-      provider === configuredProvider && this.secretStore.get('providerApiKey')
+      provider === configuredProvider &&
+      getProviderApiKey(this.secretStore, primarySource(this.configuration.getHarness())?.id ?? '')
         ? await runtime.checkAuth(provider)
         : undefined;
     return runtime.getModels(provider).map((model) => ({
@@ -138,54 +159,130 @@ class PiProviderAdapter implements ProviderAdapter {
     const runtime = await this.getCatalogRuntime();
     return runtime
       .getProviders()
-      .map((provider) => ({ id: provider.id, name: provider.name }))
+      .map((provider) => ({
+        id: provider.id,
+        name: provider.name,
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+      }))
       .sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  /** SDK catalog and local credential presence only; never invokes a model or validates the account. */
+  async listSourceModels(sourceId: string): Promise<ProviderModelInfo[]> {
+    const source = this.configuration
+      .getHarness()
+      .modelProviders.find((item) => item.id === sourceId);
+    if (!source) throw new ProviderError('PROVIDER_NOT_FOUND', '模型来源不存在');
+    const runtime = await this.getRuntimeForSource(source);
+    if (!runtime.getProvider(source.provider))
+      throw new ProviderError('PROVIDER_NOT_FOUND', '模型 Provider 不存在');
+    const auth = getProviderApiKey(this.secretStore, source.id)
+      ? await runtime.checkAuth(source.provider)
+      : undefined;
+    return runtime.getModels(source.provider).map((model) => ({
+      provider: model.provider,
+      id: model.id,
+      name: model.name,
+      reasoning: model.reasoning,
+      input: [...model.input],
+      thinkingLevels: supportedThinkingLevels(model),
+      available: auth !== undefined,
+    }));
+  }
+
+  async verifySource(sourceId: string, modelId: string): Promise<ProviderModelInfo[]> {
+    if (!modelId?.trim()) throw new ProviderError('PROBE_MODEL_REQUIRED', '请先选择要验证的模型');
+    const harness = this.configuration.getHarness();
+    const source = harness.modelProviders.find((item) => item.id === sourceId);
+    if (!source) throw new ProviderError('PROVIDER_NOT_FOUND', '模型来源不存在');
+    const key = getProviderApiKey(this.secretStore, source.id);
+    if (!key) throw new ProviderError('AUTHENTICATION_FAILED', '模型来源 API Key 尚未配置');
+    const runtime = await this.getRuntimeForSource(source);
+    if (!runtime.getProvider(source.provider)) {
+      throw new ProviderError('PROVIDER_NOT_FOUND', `模型 Provider 不存在：${source.provider}`);
+    }
+    if (!(await runtime.checkAuth(source.provider))) {
+      throw new ProviderError('AUTHENTICATION_FAILED', '模型 Provider 认证失败或 API Key 不可用');
+    }
+    const models = runtime.getModels(source.provider);
+    const probe = runtime.getModel(source.provider, modelId.trim());
+    if (!probe) throw new ProviderError('MODEL_NOT_FOUND', '所选模型不在该服务的候选目录中');
+    const signal = AbortSignal.timeout(15_000);
+    const response = await runtime
+      .completeSimple(
+        probe,
+        {
+          messages: [
+            { role: 'user', content: 'Reply with the single word OK.', timestamp: Date.now() },
+          ],
+        },
+        { timeoutMs: 15_000, maxRetries: 0, signal },
+      )
+      .catch((error: unknown) => {
+        const facts =
+          error && typeof error === 'object'
+            ? (error as { status?: unknown; code?: unknown; name?: unknown })
+            : {};
+        if (signal.aborted || facts.name === 'TimeoutError' || facts.code === 'ETIMEDOUT')
+          throw new ProviderError('MODEL_PROBE_TIMEOUT', '所选模型验证超时（15 秒），未自动重试');
+        throw describeProbeFailure(
+          {
+            stopReason: 'error',
+            errorMessage: JSON.stringify({
+              status: typeof facts.status === 'number' ? facts.status : undefined,
+              code:
+                typeof facts.code === 'string' || typeof facts.code === 'number'
+                  ? facts.code
+                  : undefined,
+            }),
+          },
+          key,
+        );
+      });
+    if (response.stopReason !== 'stop') {
+      if (signal.aborted)
+        throw new ProviderError('MODEL_PROBE_TIMEOUT', '所选模型验证超时（15 秒），未自动重试');
+      throw describeProbeFailure(response, key);
+    }
+    return models.map((model) => ({
+      provider: model.provider,
+      id: model.id,
+      name: model.name,
+      reasoning: model.reasoning,
+      input: [...model.input],
+      thinkingLevels: supportedThinkingLevels(model),
+      available: true,
+    }));
   }
 
   async checkConnectivity(): Promise<ConnectivityResult> {
     const startedAt = Date.now();
     const harness = this.configuration.getHarness();
-    const provider = harness.provider.trim();
-    if (!provider) {
-      return result('not_configured', '模型 Provider 尚未配置', startedAt, 'AUTH_NOT_CONFIGURED');
+    const source = primarySource(harness);
+    if (!source) {
+      return result('not_configured', '模型来源尚未配置', startedAt, 'AUTH_NOT_CONFIGURED');
     }
-
-    try {
-      const runtime = await this.getRuntime();
-      if (!runtime.getProvider(provider)) {
+    for (const role of ['main', 'runner', 'reviewer'] as const) {
+      const roleSource = sourceForAgent(harness, harness.agents[role].providerSourceId);
+      if (!roleSource || !getProviderApiKey(this.secretStore, roleSource.id)) {
         return result(
-          'failed',
-          `模型 Provider 不存在：${provider}`,
+          'not_configured',
+          `${role} 模型来源 API Key 尚未配置`,
           startedAt,
-          'PROVIDER_NOT_FOUND',
+          'AUTH_NOT_CONFIGURED',
         );
       }
-      const models = (['main-a', 'runner', 'reviewer'] as const).map((role) => ({
-        role,
-        model: this.resolveConfiguredModel(runtime, provider, harness, role),
-      }));
+    }
+    try {
+      const models: Array<{ role: 'main-a' | 'runner' | 'reviewer'; model: PiModel }> = [];
+      for (const role of ['main-a', 'runner', 'reviewer'] as const) {
+        models.push({ role, model: await this.resolveModel(role) });
+      }
       const mainModel = models.find((item) => item.role === 'main-a')?.model;
       if (!mainModel) {
         return result('failed', 'Main 模型不存在', startedAt, 'MODEL_NOT_FOUND');
       }
 
-      if (!this.secretStore.get('providerApiKey')) {
-        return result(
-          'not_configured',
-          '模型 Provider API Key 尚未配置',
-          startedAt,
-          'AUTH_NOT_CONFIGURED',
-        );
-      }
-      const auth = await runtime.checkAuth(provider);
-      if (!auth) {
-        return result(
-          'failed',
-          '模型 Provider 认证失败或 API Key 不可用',
-          startedAt,
-          'AUTHENTICATION_FAILED',
-        );
-      }
       const reviewerModel = models.find((item) => item.role === 'reviewer')?.model;
       if (!reviewerModel?.input.some((input) => input.toLowerCase() === 'image')) {
         return result(
@@ -196,7 +293,9 @@ class PiProviderAdapter implements ProviderAdapter {
         );
       }
 
-      const response = await runtime.completeSimple(
+      const mainSource = sourceForAgent(harness, harness.agents.main.providerSourceId) ?? source;
+      const mainRuntime = await this.getRuntimeForSource(mainSource);
+      const response = await mainRuntime.completeSimple(
         mainModel,
         {
           messages: [
@@ -210,7 +309,7 @@ class PiProviderAdapter implements ProviderAdapter {
       if (response.stopReason !== 'stop') {
         return result('failed', '模型 Provider 探测未正常完成', startedAt, 'REQUEST_FAILED');
       }
-      return result('ok', `Provider ${provider} 与三个角色模型均可用`, startedAt);
+      return result('ok', '三个角色的模型来源与模型均可用', startedAt);
     } catch (error) {
       if (error instanceof ProviderError) {
         if (error.code === 'MODEL_NOT_FOUND') {
@@ -238,9 +337,10 @@ class PiProviderAdapter implements ProviderAdapter {
     runtime: ModelRuntime,
     provider: string,
     harness: HarnessConfig,
-    role: AgentRole,
+    role: SessionRole,
+    config?: AgentConfig,
   ): PiModel {
-    const agent = harness.agents[configuredRole(role)];
+    const agent = config ?? agentConfig(harness, role);
     if (!agent.model.trim()) {
       throw new ProviderError('MODEL_NOT_FOUND', `${role} 模型尚未配置`);
     }
@@ -251,11 +351,7 @@ class PiProviderAdapter implements ProviderAdapter {
         `${role} 模型不存在：${provider}/${agent.model.trim()}`,
       );
     }
-    assertThinkingSupported(model, effectiveStageThinking(role), role);
-    if (role === 'main-a') {
-      // Validate both uses of the one Main model without adding a fourth agent/check.
-      assertThinkingSupported(model, effectiveStageThinking('main-b'), 'main-b');
-    }
+    selectStageThinking(model, role, agent.thinking);
     return model;
   }
 
@@ -273,14 +369,68 @@ class PiProviderAdapter implements ProviderAdapter {
     });
   }
 
-  private async syncCredential(provider: string): Promise<void> {
-    const key = this.secretStore.get('providerApiKey');
+  private async syncCredential(
+    credentials: MemoryCredentialStore,
+    provider: string,
+    sourceId: string,
+  ): Promise<void> {
+    const key = getProviderApiKey(this.secretStore, sourceId);
     if (key) {
-      await this.credentials.modify(provider, async () => ({ type: 'api_key', key }));
+      await credentials.modify(provider, async () => ({ type: 'api_key', key }));
     } else {
-      await this.credentials.delete(provider);
+      await credentials.delete(provider);
     }
   }
+}
+
+/** Expose only protocol status/code, never an upstream response body or reflected credentials. */
+function describeProbeFailure(
+  response: { stopReason: string; errorMessage?: string },
+  key: string,
+): ProviderError {
+  const raw = response.errorMessage ?? '';
+  const prefix = /^(\d{3}):\s*/.exec(raw);
+  let status = prefix ? Number(prefix[1]) : undefined;
+  let code: string | undefined;
+  try {
+    const parsed = JSON.parse(prefix ? raw.slice(prefix[0].length) : raw) as Record<
+      string,
+      unknown
+    >;
+    const nested =
+      parsed.error && typeof parsed.error === 'object'
+        ? (parsed.error as Record<string, unknown>)
+        : parsed;
+    const candidate = String(nested.code ?? '');
+    if (
+      candidate !== key &&
+      (/^\d{1,12}$/.test(candidate) || /^[a-z]+(?:_[a-z]+)+$/i.test(candidate)) &&
+      candidate.length <= 64
+    )
+      code = candidate;
+    if (
+      !status &&
+      typeof parsed.status === 'number' &&
+      parsed.status >= 100 &&
+      parsed.status <= 599
+    )
+      status = parsed.status;
+  } catch {
+    /* SDK transport failures may not have a structured body. */
+  }
+  const detail = [status ? `HTTP ${status}` : '', code ? `上游错误码 ${code}` : '']
+    .filter(Boolean)
+    .join('，');
+  const suffix = detail ? `（${detail}）` : `（结束原因 ${response.stopReason}）`;
+  return status === 401 || status === 403
+    ? new ProviderError(
+        'AUTHENTICATION_FAILED',
+        `所选模型身份验证失败${suffix}。请核对该服务的 API Key、账号权限及对应服务地址；配置和模型选择已保留`,
+      )
+    : new ProviderError(
+        'MODEL_PROBE_FAILED',
+        `所选模型验证未完成${suffix}。未自动重试，配置和模型选择已保留`,
+      );
 }
 
 class MemoryCredentialStore {
@@ -321,9 +471,40 @@ class MemoryCredentialStore {
   }
 }
 
-/** Product stage policy; persisted three-agent preferences are not rewritten. */
-export function effectiveStageThinking(role: AgentRole): ThinkingLevel {
-  return role === 'main-a' || role === 'reviewer' ? 'low' : 'off';
+/** Default used when a role has no valid persisted preference for its selected model. */
+export function effectiveStageThinking(role: SessionRole): ThinkingLevel {
+  return role === 'runner' ? 'off' : 'low';
+}
+
+/** Keep a supported preference, otherwise map the role default to the model's levels. */
+export function selectStageThinking(
+  model: PiModel,
+  role: SessionRole,
+  configured?: ThinkingLevel,
+): ThinkingLevel {
+  const levels = supportedThinkingLevels(model);
+  if (configured && levels.includes(configured)) return configured;
+  if (role === 'assistant-global' || role === 'assistant-project')
+    return selectHighestThinking(model);
+  const relativeIndex = effectiveStageThinking(role) === 'low' ? 1 : 0;
+  const selected = levels[Math.min(relativeIndex, levels.length - 1)];
+  if (!selected) {
+    throw new ProviderError('THINKING_UNSUPPORTED', `${role} 模型没有可用的 thinking level`);
+  }
+  return selected;
+}
+
+/** Foundation work must use a real supported reasoning level, never silently fall back to off. */
+export function selectHighestThinking(model: PiModel): ThinkingLevel {
+  const selected = supportedThinkingLevels(model)
+    .filter((level) => level !== 'off')
+    .at(-1);
+  if (!selected)
+    throw new ProviderError(
+      'THINKING_UNSUPPORTED',
+      '环境准备与初始化要求支持思考的模型；当前模型不支持，请更换模型后重试',
+    );
+  return selected;
 }
 
 export function supportedThinkingLevels(model: PiModel): ThinkingLevel[] {
@@ -338,14 +519,34 @@ export function isThinkingSupported(model: PiModel, level: ThinkingLevel): boole
   return true;
 }
 
-function assertThinkingSupported(model: PiModel, level: ThinkingLevel, role: AgentRole): void {
-  if (!isThinkingSupported(model, level)) {
-    throw new ProviderError('THINKING_UNSUPPORTED', `${role} 模型不支持 thinking level：${level}`);
-  }
+function agentConfig(harness: HarnessConfig, role: SessionRole) {
+  if (role === 'assistant-global' || role === 'assistant-project') return assistantConfig(harness);
+  return harness.agents[role === 'main-a' || role === 'main-b' ? 'main' : role];
 }
 
-function configuredRole(role: AgentRole): 'main' | 'runner' | 'reviewer' {
-  return role === 'main-a' || role === 'main-b' ? 'main' : role;
+function primarySource(harness: HarnessConfig): ModelProviderSource | undefined {
+  return (
+    harness.modelProviders[0] ??
+    (harness.provider.trim()
+      ? {
+          id: 'default',
+          name: harness.provider.trim(),
+          provider: harness.provider.trim(),
+          baseUrl: harness.providerBaseUrl.trim(),
+          verifiedAt: null,
+          models: [],
+        }
+      : undefined)
+  );
+}
+
+function sourceForAgent(
+  harness: HarnessConfig,
+  sourceId: string | undefined,
+): ModelProviderSource | undefined {
+  return sourceId
+    ? harness.modelProviders.find((item) => item.id === sourceId)
+    : primarySource(harness);
 }
 
 function result(

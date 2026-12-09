@@ -350,11 +350,12 @@ class DefaultRunEvidenceStore implements RunEvidenceStore {
       const reference = this.references.get(filename);
       if (reference) {
         const object = await this.readUploadedObject(reference.objectKey);
+        this.assertStoredIntegrity(reference, object.body);
         return {
           filename,
           body: object.body,
           contentType: object.contentType || reference.contentType,
-          source: 'oss',
+          source: reference.storage === 'local' ? 'local' : 'oss',
           url: reference.url,
           screenshotInspection: this.screenshotFor(filename, object.body),
         };
@@ -382,11 +383,12 @@ class DefaultRunEvidenceStore implements RunEvidenceStore {
     }
     try {
       const object = await this.readUploadedObject(reference.objectKey);
+      this.assertStoredIntegrity(reference, object.body);
       return {
         filename,
         body: object.body,
         contentType: object.contentType || reference.contentType,
-        source: 'oss',
+        source: reference.storage === 'local' ? 'local' : 'oss',
         url: reference.url,
         screenshotInspection: this.screenshotFor(filename, object.body),
       };
@@ -394,6 +396,15 @@ class DefaultRunEvidenceStore implements RunEvidenceStore {
       this.readFailures += 1;
       throw error;
     }
+  }
+
+  private assertStoredIntegrity(reference: EvidenceReference, body: Buffer) {
+    if (
+      reference.storage === 'local' &&
+      (body.byteLength !== reference.sizeBytes ||
+        createHash('sha256').update(body).digest('hex') !== reference.sha256)
+    )
+      throw new EvidenceIntegrityError('本机已存证据完整性校验失败');
   }
 
   private async readUploadedObject(key: string) {
@@ -903,14 +914,17 @@ export function createReviewerEvidenceTools(
 
 export function evidenceReferenceContext(references: readonly EvidenceReference[]): string {
   return JSON.stringify(
-    references.map(({ filename, url, contentType, sizeBytes, sha256, screenshotInspection }) => ({
-      filename,
-      url,
-      contentType,
-      sizeBytes,
-      sha256,
-      screenshotInspection,
-    })),
+    references.map(
+      ({ filename, url, contentType, sizeBytes, sha256, screenshotInspection, storage }) => ({
+        storage: storage ?? 'oss',
+        filename,
+        url,
+        contentType,
+        sizeBytes,
+        sha256,
+        screenshotInspection,
+      }),
+    ),
   );
 }
 

@@ -13,6 +13,7 @@ export default tseslint.config(
       '.cache/**',
       'test-results/**',
       'playwright-report/**',
+      'docs/archive/**', // archived historical design prototypes and reviews
     ],
   },
   eslint.configs.recommended,

@@ -57,6 +57,8 @@ export interface OssObjectMetadata {
 }
 
 export interface OssAdapter {
+  /** The evidence transport contract is shared with immutable local snapshots. */
+  readonly storageKind?: 'local' | 'oss';
   isConfigured(): boolean;
   objectKey(runId: string, filename: string): string;
   stableUrlForKey(key: string): string;
@@ -103,7 +105,7 @@ export class OssError extends Error {
 
 /** Upload a fixed byte snapshot; never reopen a producer's mutable file after sanitization. */
 export async function uploadEvidenceBody(
-  oss: Pick<OssAdapter, 'objectKey' | 'putObject' | 'stableUrlForKey'>,
+  oss: Pick<OssAdapter, 'objectKey' | 'putObject' | 'stableUrlForKey' | 'storageKind'>,
   runId: string,
   filename: string,
   body: Buffer,
@@ -117,6 +119,7 @@ export async function uploadEvidenceBody(
   await oss.putObject(key, body, contentType);
   return {
     id: encodeObjectKey(key),
+    ...(oss.storageKind === 'local' ? { storage: 'local' as const } : {}),
     filename,
     objectKey: key,
     url: oss.stableUrlForKey(key),
@@ -179,7 +182,7 @@ class S3OssAdapter implements OssAdapter {
     const settings = this.readSettings();
     if (!settings) throw new OssError('OSS_NOT_CONFIGURED', 'OSS 尚未完成配置');
 
-    if (settings.publicBaseUrl !== '') {
+    if (settings.accessMode === 'public' && settings.publicBaseUrl !== '') {
       const base = parsePublicBaseUrl(settings.publicBaseUrl);
       const basePath = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
       base.pathname = `${basePath}${key.split('/').map(encodeURIComponent).join('/')}`;
@@ -322,7 +325,7 @@ class S3OssAdapter implements OssAdapter {
         /^\//,
         '',
       );
-    const body = Buffer.from('luowang-oss-connectivity-v1', 'utf8');
+    const body = Buffer.from('catchnet-oss-connectivity-v1', 'utf8');
     let result: ConnectivityResult = {
       status: 'failed',
       message: 'OSS 测试对象读写失败',
@@ -505,7 +508,7 @@ function normalizeObjectPrefix(value: string): string {
 function parseEndpoint(value: string): URL {
   let endpoint: URL;
   try {
-    endpoint = new URL(value.trim());
+    endpoint = new URL(withDefaultHttps(value));
   } catch {
     throw new OssError('OSS_CONFIGURATION_INVALID', 'OSS endpoint 配置无效');
   }
@@ -520,7 +523,7 @@ function parseEndpoint(value: string): URL {
 function parsePublicBaseUrl(value: string): URL {
   let base: URL;
   try {
-    base = new URL(value);
+    base = new URL(withDefaultHttps(value));
   } catch {
     throw new OssError('OSS_CONFIGURATION_INVALID', 'OSS public base URL 配置无效');
   }
@@ -531,6 +534,11 @@ function parsePublicBaseUrl(value: string): URL {
     throw new OssError('OSS_CONFIGURATION_INVALID', 'OSS public base URL 不能包含查询参数');
   }
   return base;
+}
+
+function withDefaultHttps(value: string): string {
+  const trimmed = value.trim();
+  return /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
 }
 
 function encodeObjectKey(key: string): string {

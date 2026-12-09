@@ -15,6 +15,8 @@ import type {
 } from '../../src/server/runs/types.js';
 
 export type LocalModelBehavior =
+  | 'stall'
+  | 'browser-stall'
   | 'model-error'
   | 'missing-plan'
   | 'normal'
@@ -48,6 +50,7 @@ export interface LocalPiSessionRecord {
 }
 
 export interface LocalModelProtocol {
+  abortedRequests: number;
   sessions: LocalPiSessionRecord[];
   observedToolResults: Set<string>;
   requestCount: number;
@@ -72,7 +75,7 @@ interface NextTool {
 export async function startLocalModelProtocol(
   behavior: LocalModelBehavior = 'normal',
 ): Promise<LocalModelProtocol> {
-  const directory = await mkdtemp(join(tmpdir(), 'luowang-local-model-'));
+  const directory = await mkdtemp(join(tmpdir(), 'catchnet-local-model-'));
   const server = createServer((request, response) => {
     void handleRequest(request, response, behavior, protocolState);
   });
@@ -87,7 +90,7 @@ export async function startLocalModelProtocol(
     modelsPath,
     JSON.stringify({
       providers: {
-        'luowang-local': {
+        'catchnet-local': {
           baseUrl: `http://127.0.0.1:${address.port}/v1`,
           api: 'openai-completions',
           apiKey: 'local-protocol-placeholder',
@@ -95,7 +98,7 @@ export async function startLocalModelProtocol(
             {
               id: 'deterministic-tool-model',
               name: 'Deterministic local tool model',
-              reasoning: false,
+              reasoning: true,
               input: ['text'],
               contextWindow: 128000,
               maxTokens: 4096,
@@ -119,15 +122,22 @@ export async function startLocalModelProtocol(
     refreshOnCreate: false,
     allowModelNetwork: false,
   });
-  const model = runtime.getModel('luowang-local', 'deterministic-tool-model');
+  const model = runtime.getModel('catchnet-local', 'deterministic-tool-model');
   if (!model) throw new Error('本地模型未注册');
   const provider = new LocalProvider(runtime, model);
   const productionFactory = createPiAgentSessionFactory({ provider });
   const sessions: LocalPiSessionRecord[] = [];
   const recordingFactory = new RecordingProductionFactory(productionFactory, sessions);
-  const protocolState = { requestCount: 0, observedToolResults: new Set<string>() };
+  const protocolState = {
+    requestCount: 0,
+    abortedRequests: 0,
+    observedToolResults: new Set<string>(),
+  };
 
   return {
+    get abortedRequests() {
+      return protocolState.abortedRequests;
+    },
     sessions,
     observedToolResults: protocolState.observedToolResults,
     get requestCount() {
@@ -135,6 +145,7 @@ export async function startLocalModelProtocol(
     },
     sessionFactory: recordingFactory,
     close: async () => {
+      server.closeAllConnections();
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
       );
@@ -165,7 +176,13 @@ class LocalProvider implements ProviderAdapter {
         name: this.model.name,
         reasoning: this.model.reasoning,
         input: [...this.model.input],
-        thinkingLevels: ['off' as const],
+        thinkingLevels: [
+          'off' as const,
+          'minimal' as const,
+          'low' as const,
+          'medium' as const,
+          'high' as const,
+        ],
         available: true,
       },
     ];
@@ -188,7 +205,14 @@ class RecordingProductionFactory implements AgentSessionFactory {
   ) {}
 
   async create(input: AgentSessionInput): Promise<AgentSession> {
-    const session = await this.delegate.create(input);
+    let resolvedThinking = input.config.thinking;
+    const session = await this.delegate.create({
+      ...input,
+      onThinkingResolved: (level) => {
+        resolvedThinking = level;
+        input.onThinkingResolved?.(level);
+      },
+    });
     const instructionInput = input as AgentSessionInput & {
       sessionKind?: string;
       roleInstructionVersions?: LocalPiSessionRecord['roleInstructionVersions'];
@@ -197,7 +221,7 @@ class RecordingProductionFactory implements AgentSessionFactory {
       id: session.sessionId ?? `pi-session-${this.records.length + 1}`,
       role: input.role,
       model: input.config.model,
-      thinking: input.config.thinking,
+      thinking: resolvedThinking,
       tools: input.customTools.map((tool) => tool.name),
       systemPrompt: input.systemPrompt,
       sessionKind: instructionInput.sessionKind ?? null,
@@ -231,7 +255,7 @@ async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
   behavior: LocalModelBehavior,
-  state: { requestCount: number; observedToolResults: Set<string> },
+  state: { requestCount: number; abortedRequests: number; observedToolResults: Set<string> },
 ): Promise<void> {
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
     response.writeHead(404).end();
@@ -239,6 +263,19 @@ async function handleRequest(
   }
   state.requestCount += 1;
   const body = JSON.parse(await readBody(request)) as ChatRequest;
+  if (
+    behavior === 'stall' ||
+    (behavior === 'browser-stall' && body.messages?.some((message) => message.role === 'tool'))
+  ) {
+    for (const message of body.messages ?? [])
+      if (message.role === 'tool') state.observedToolResults.add(messageText(message));
+    response.on('close', () => {
+      state.abortedRequests++;
+    });
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.flushHeaders();
+    return;
+  }
   const toolNames = (body.tools ?? [])
     .map((tool) => tool.function?.name)
     .filter((name): name is string => Boolean(name));
@@ -345,6 +382,12 @@ function nextTool(
   behavior: LocalModelBehavior,
   sourceReferences: Array<{ receiptId: string; coverage: 'returned-range' }>,
 ): NextTool | null {
+  if (behavior === 'browser-stall')
+    return tool('mcp', {
+      server: 'playwright',
+      tool: 'browser_navigate',
+      args: { url: 'about:blank' },
+    });
   if (behavior === 'missing-plan' || behavior === 'model-error') return null;
   if (behavior === 'invalid-tool') {
     if (called.length === 0) {
@@ -448,7 +491,7 @@ function nextTool(
     ) {
       const context = parseRunContext(prompt);
       return tool('register_test_data', {
-        id: `luowang-${context.runId}-special-review-data`,
+        id: `catchnet-${context.runId}-special-review-data`,
         description: 'special review cleanup fixture',
       });
     }

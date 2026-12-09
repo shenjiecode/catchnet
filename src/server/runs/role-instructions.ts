@@ -11,6 +11,11 @@ const MAX_INSTRUCTION_BYTES = 256 * 1024;
 
 const RESOURCE_FILES = {
   common: 'common.md',
+  'plain-conversation': 'skills/plain-conversation/SKILL.md',
+  'document-writing': 'skills/document-writing/SKILL.md',
+  'visual-explanation': 'skills/visual-explanation/SKILL.md',
+  'assistant-global': 'assistant-global.md',
+  'project-preparation-dialogue': 'project-preparation-dialogue.md',
   'main-planning': 'main-planning.md',
   'code-understanding': 'code-understanding.md',
   'runner-execution': 'runner-execution.md',
@@ -20,6 +25,12 @@ const RESOURCE_FILES = {
 } as const;
 
 type RoleInstructionId = keyof typeof RESOURCE_FILES;
+
+export const COMMUNICATION_SKILL_IDS = [
+  'plain-conversation',
+  'document-writing',
+  'visual-explanation',
+] as const;
 
 const SESSION_RESOURCE_IDS: Record<AgentSessionKind, readonly RoleInstructionId[]> = {
   'main-planning': ['common', 'main-planning', 'code-understanding'],
@@ -58,6 +69,7 @@ export function createRoleInstructionLoader(
     async load(kind, initialization) {
       const ids = [
         ...SESSION_RESOURCE_IDS[kind],
+        ...COMMUNICATION_SKILL_IDS,
         ...(initialization && (kind === 'main-planning' || kind === 'main-finalization')
           ? (['scenario-initialization'] as const)
           : []),
@@ -78,6 +90,44 @@ export function createRoleInstructionLoader(
   };
 }
 
+export async function loadPreparationDialogueInstructions(): Promise<LoadedRoleInstructions> {
+  const resources = await Promise.all(
+    ['project-preparation-dialogue', 'code-understanding', ...COMMUNICATION_SKILL_IDS].map((id) =>
+      loadResource(
+        defaultResourceDirectory(),
+        id as RoleInstructionId,
+        normalizedApplicationVersion(undefined),
+      ),
+    ),
+  );
+  return {
+    content: resources.map((r) => r.content).join('\n\n'),
+    versions: resources.map(({ id, formatVersion, applicationVersion, sha256 }) => ({
+      id,
+      formatVersion,
+      applicationVersion,
+      sha256,
+    })),
+  };
+}
+
+export async function loadGlobalAssistantInstructions(): Promise<LoadedRoleInstructions> {
+  const resources = await Promise.all(
+    (['assistant-global', ...COMMUNICATION_SKILL_IDS] as const).map((id) =>
+      loadResource(defaultResourceDirectory(), id, normalizedApplicationVersion(undefined)),
+    ),
+  );
+  return {
+    content: resources.map((r) => r.content).join('\n\n'),
+    versions: resources.map(({ id, formatVersion, applicationVersion, sha256 }) => ({
+      id,
+      formatVersion,
+      applicationVersion,
+      sha256,
+    })),
+  };
+}
+
 async function loadResource(
   resourceDirectory: string,
   id: RoleInstructionId,
@@ -86,13 +136,18 @@ async function loadResource(
   const filename = RESOURCE_FILES[id];
   const path = resolve(resourceDirectory, filename);
   try {
+    let parent = resolve(resourceDirectory);
+    for (const part of filename.split('/').slice(0, -1)) {
+      parent = resolve(parent, part);
+      if (!(await lstat(parent)).isDirectory()) throw new Error('invalid resource directory');
+    }
     const metadata = await lstat(path);
     if (!metadata.isFile() || metadata.size === 0 || metadata.size > MAX_INSTRUCTION_BYTES) {
       throw new Error('invalid resource');
     }
     const content = await readFile(path, 'utf8');
     if (content.trim() === '') throw new Error('empty resource');
-    const expectedMarker = `luowang-role-id: ${id}; format-version: ${FORMAT_VERSION}`;
+    const expectedMarker = `catchnet-role-id: ${id}; format-version: ${FORMAT_VERSION}`;
     if (!content.includes(expectedMarker)) throw new Error('invalid marker');
     return {
       id,
@@ -116,6 +171,6 @@ function defaultResourceDirectory(): string {
 }
 
 function normalizedApplicationVersion(value: string | undefined): string {
-  const version = value ?? process.env.LUOWANG_VERSION ?? DEFAULT_VERSION;
+  const version = value ?? process.env.CATCHNET_VERSION ?? DEFAULT_VERSION;
   return version.trim() === '' ? DEFAULT_VERSION : version.trim();
 }

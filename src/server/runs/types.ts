@@ -10,8 +10,13 @@ import type {
 import type { InlineExtension, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { ScenarioPatchValidation } from '../repository/scenario-patch.js';
 import type { SelectedScenarioSnapshot } from './selected-scenarios.js';
+import type { RunCapabilities } from './capabilities.js';
 
 export type AgentRole = 'main-a' | 'runner' | 'reviewer' | 'main-b';
+
+/** Assistant roles are NOT Run roles; normal Run enumeration remains unchanged. */
+export type SessionRole = AgentRole | 'assistant-global' | 'assistant-project';
+export type AssistantSessionKind = 'assistant-global' | 'assistant-project';
 
 export type AgentSessionKind =
   'main-planning' | 'runner-execution' | 'reviewer-audit' | 'main-finalization';
@@ -40,6 +45,10 @@ export interface RunInput {
 }
 
 export interface RunContext {
+  testPreparation?: import('../../shared/project-preparation.js').RunTestPreparation;
+  preparationResults?: Array<{ kind: 'data' | 'account'; label: string; exitCode: number | null }>;
+  capabilities?: RunCapabilities;
+  runtimeBaseUrl: string | null;
   runId: string;
   request: string;
   trigger: RunTrigger;
@@ -62,8 +71,13 @@ export interface RunContext {
 }
 
 export interface AgentSessionInput {
-  role: AgentRole;
-  sessionKind: AgentSessionKind;
+  signal?: AbortSignal;
+  thinkingPolicy?: 'highest';
+  onThinkingResolved?: (level: import('../../shared/types.js').ThinkingLevel) => void;
+  /** Safe tool metadata only; never arguments, model text or hidden reasoning. */
+  onToolActivity?: (event: { name: string; label: string; failed: boolean }) => void;
+  role: SessionRole;
+  sessionKind: AgentSessionKind | AssistantSessionKind;
   config: AgentConfig;
   cwd: string;
   toolNames: string[];
@@ -78,22 +92,10 @@ export interface AgentSession {
   readonly sessionId?: string;
   prompt(message: string): Promise<void>;
   dispose(): void | Promise<void>;
-  usage?(): AgentSessionUsage;
+  usage?(): AgentSessionUsage | undefined;
 }
 
-export interface AgentSessionUsage {
-  provider: string;
-  model: string;
-  tokens: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    total: number;
-  };
-  /** SDK catalog estimate, never a verified provider bill. */
-  sdkEstimatedCostUsd: number | null;
-}
+export type AgentSessionUsage = import('../../shared/types.js').ModelUsage;
 
 export interface AgentSessionFactory {
   create(input: AgentSessionInput): Promise<AgentSession>;
@@ -110,6 +112,8 @@ export interface RunDetailSnapshot extends RunSnapshot {
 
 export interface RunState extends RunSnapshot {
   completion?: Promise<void>;
+  stopController?: AbortController;
+  completionCommitted?: boolean;
 }
 
 export type RunProgressListener = (run: RunSnapshot) => void;

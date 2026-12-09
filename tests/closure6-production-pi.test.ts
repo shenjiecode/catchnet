@@ -52,24 +52,14 @@ describe('Closure 6 local production Pi path', () => {
     assert.equal(accounting.costBasis, 'sdk-catalog-estimate-not-provider-bill');
     assert.equal(accounting.totals.sdkEstimatedCostUsd, null);
     assert.equal('agent-usage.json' in result.artifacts, false);
-    assert.equal(
-      accounting.totals.tokens.total,
-      accounting.sessions.reduce(
-        (sum: number, entry: { usage: { tokens: { total: number } } }) =>
-          sum + entry.usage.tokens.total,
-        0,
-      ),
-    );
+    assert.equal(accounting.totals.tokens, null); // This protocol fixture sends no usage.
     assert.deepEqual(
       accounting.sessions.map((entry: { kind: string }) => entry.kind),
       ['main-planning', 'runner-execution', 'reviewer-audit', 'main-finalization'],
     );
-    assert.ok(
-      accounting.sessions.every(
-        (entry: { usage: { tokens: { total: number }; sdkEstimatedCostUsd: number | null } }) =>
-          Number.isFinite(entry.usage.tokens.total) && entry.usage.sdkEstimatedCostUsd === null,
-      ),
-    );
+    assert.ok(accounting.sessions.every((entry: { usage: unknown }) => entry.usage === null));
+    assert.equal(result.telemetry?.sessions.length, 4);
+    assert.ok(result.telemetry?.stages.every((stage) => stage.finishedAt !== null));
     assert.ok(
       [...context.model.observedToolResults].some((value) => value.includes('旧计划未修改')),
     );
@@ -172,7 +162,7 @@ describe('Closure 6 local production Pi path', () => {
     assert.ok(![...context.evidence.objects.keys()].some((key) => key.includes('source-reads')));
     assert.deepEqual(
       context.model.sessions.map((session) => session.thinking),
-      ['low', 'off', 'low', 'off'],
+      ['off', 'off', 'off', 'off'],
     );
     assert.ok(context.model.requestCount > context.model.sessions.length);
     const commandKey = `${result.runId}/command-1.json`;
@@ -212,9 +202,9 @@ describe('Closure 6 local production Pi path', () => {
       assert.equal(prompt.split(content).length - 1, 1);
       assert.equal(prompt.split(method).length - 1, index === 0 ? 1 : 0);
       for (const other of resources.filter((id) => id !== resource)) {
-        assert.ok(!prompt.includes(`luowang-role-id: ${other};`));
+        assert.ok(!prompt.includes(`catchnet-role-id: ${other};`));
       }
-      assert.ok(!prompt.includes('luowang-role-id: scenario-initialization;'));
+      assert.ok(!prompt.includes('catchnet-role-id: scenario-initialization;'));
     }
   });
 
@@ -368,6 +358,20 @@ describe('Closure 6 local production Pi path', () => {
       'main-b',
     ]);
     assert.equal(new Set(context.model.sessions.map((session) => session.id)).size, 6);
+    assert.deepEqual(
+      context.model.sessions.map((session) => session.thinking),
+      Array(6).fill('high'),
+    );
+    assert.deepEqual(
+      result.telemetry?.sessions.map((session) => session.thinking),
+      Array(6).fill('high'),
+    );
+    for (const session of context.model.sessions) {
+      assert.ok(session.prompts.some((prompt) => prompt.includes('fixture-project-mock-only')));
+      assert.ok(session.prompts.some((prompt) => prompt.includes('fixture-login-check')));
+      assert.match(session.systemPrompt, /已知问题与继续执行/);
+      assert.match(session.systemPrompt, /不能证明注册/);
+    }
     const metadata = JSON.parse(result.artifacts['plan.md']!.split('\n')[1]!);
     const reads = JSON.parse(
       await readFile(
@@ -611,7 +615,7 @@ async function createContext(
   behavior: LocalModelBehavior,
   withScenarioBranch = true,
 ): Promise<ProductionContext> {
-  const root = await mkdtemp(join(tmpdir(), 'luowang-closure6-'));
+  const root = await mkdtemp(join(tmpdir(), 'catchnet-closure6-'));
   cleanup.push(async () => rm(root, { recursive: true, force: true }));
   const remote = join(root, 'remote.git');
   const source = join(root, 'source');
@@ -621,8 +625,8 @@ async function createContext(
   await mkdir(source, { recursive: true });
   await git(['init', '--bare', remote], root);
   await git(['init', '--initial-branch=main'], source);
-  await git(['config', 'user.name', 'LuoWang Closure 6'], source);
-  await git(['config', 'user.email', 'luowang-closure6@example.test'], source);
+  await git(['config', 'user.name', 'Catchnet Closure 6'], source);
+  await git(['config', 'user.email', 'catchnet-closure6@example.test'], source);
   await writeFile(join(source, 'README.md'), '# Local Pi target\n', 'utf8');
   if (behavior === 'reuse-existing' || behavior === 'omit-modified') {
     const scenarioDirectory = join(source, 'docs', 'scenario-testing', 'scenarios');
@@ -660,11 +664,11 @@ tags:
 
   const config = loadConfig({
     NODE_ENV: 'test',
-    LUOWANG_DATA_DIR: dataDir,
-    LUOWANG_REPO_DIR: clone,
-    LUOWANG_REPORT_DIR: reportDir,
-    LUOWANG_ADMIN_PASSWORD: 'closure6-local-admin-password!',
-    LUOWANG_MASTER_KEY: 'closure6-local-master-key',
+    CATCHNET_DATA_DIR: dataDir,
+    CATCHNET_REPO_DIR: clone,
+    CATCHNET_REPORT_DIR: reportDir,
+    CATCHNET_ADMIN_PASSWORD: 'closure6-local-admin-password!',
+    CATCHNET_MASTER_KEY: 'closure6-local-master-key',
   });
   const database = initializeDatabase(config);
   cleanup.push(async () => database.close());
@@ -679,7 +683,7 @@ tags:
     baseUrl: 'http://127.0.0.1:4173',
   });
   configuration.updateHarness({
-    provider: 'luowang-local',
+    provider: 'catchnet-local',
     agents: {
       main: { model: 'deterministic-tool-model', thinking: 'off' },
       runner: { model: 'deterministic-tool-model', thinking: 'off' },
@@ -709,6 +713,23 @@ tags:
     },
   });
   const orchestrator = createRunOrchestrator({
+    testPreparation: {
+      sourceCommit: 'a'.repeat(40),
+      plan: {
+        scope: 'fixture-project-mock-only',
+        data: 'synthetic data',
+        account: { mode: 'provided', description: 'fixture user' },
+        externalServices: 'project mock only; no real payments',
+        decisions: [],
+        evidence: ['fixture source'],
+      },
+    },
+    runtimeEnvironmentFactory: async () => ({
+      baseUrl: null,
+      browserAvailable: false,
+      preparationResults: [{ kind: 'account', label: 'fixture-login-check', exitCode: 0 }],
+      async close() {},
+    }),
     configuration,
     repository,
     reportDir,
@@ -773,6 +794,9 @@ function assertSessionSequence(
         'common',
         roleIds[session.sessionKind as string] as string,
         ...(session.sessionKind === 'main-planning' ? ['code-understanding'] : []),
+        'plain-conversation',
+        'document-writing',
+        'visual-explanation',
         ...(expectsInitialization ? ['scenario-initialization'] : []),
       ];
       assert.deepEqual(ids, expectedIds);
@@ -796,7 +820,7 @@ function assertSessionSequence(
         'code-understanding',
       ]) {
         assert.equal(
-          session.systemPrompt.includes(`luowang-role-id: ${roleId};`),
+          session.systemPrompt.includes(`catchnet-role-id: ${roleId};`),
           expectedIds.includes(roleId),
           `${session.sessionKind} system prompt role marker mismatch: ${roleId}`,
         );

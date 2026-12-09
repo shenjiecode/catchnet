@@ -7,7 +7,15 @@ import {
   type ConfigurationStore,
 } from '../configuration.js';
 
-const DEPLOYMENT_FIELDS = new Set(['provider', 'providerBaseUrl', 'agents', 'mcp', 'oss', 'local']);
+const DEPLOYMENT_FIELDS = new Set([
+  'provider',
+  'providerBaseUrl',
+  'modelProviders',
+  'agents',
+  'mcp',
+  'oss',
+  'local',
+]);
 const OSS_DESTINATION_FIELDS = [
   'endpoint',
   'region',
@@ -52,6 +60,7 @@ export function createDeploymentConfigurationStore(
         const executionChange =
           before.provider !== after.provider ||
           before.providerBaseUrl !== after.providerBaseUrl ||
+          JSON.stringify(before.modelProviders) !== JSON.stringify(after.modelProviders) ||
           JSON.stringify(before.agents) !== JSON.stringify(after.agents) ||
           JSON.stringify(before.mcp) !== JSON.stringify(after.mcp);
         const ossChange = OSS_DESTINATION_FIELDS.some(
@@ -69,7 +78,9 @@ export function createDeploymentConfigurationStore(
         }
         if (ossChange) {
           const references = database
-            .prepare("SELECT 1 FROM run_store_runs WHERE evidence_json <> '[]' LIMIT 1")
+            .prepare(
+              "SELECT 1 FROM run_store_runs, json_each(run_store_runs.evidence_json) AS evidence WHERE coalesce(json_extract(evidence.value, '$.storage'), 'oss') <> 'local' LIMIT 1",
+            )
             .get();
           if (references)
             throw new ConfigurationError('已有 Run 引用 OSS 证据，不能原位修改存储目的地');

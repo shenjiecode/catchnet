@@ -1,7 +1,10 @@
+import { displayUserTerms } from '../shared/assistant-presentation';
+
 export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -25,19 +28,25 @@ export async function requestJson<T>(url: string, init: RequestInit = {}): Promi
   }
 
   if (!response.ok) {
-    if (response.status === 401) window.dispatchEvent(new Event('luowang:unauthorized'));
-    const message =
-      isRecord(payload) && isRecord(payload.error) && typeof payload.error.message === 'string'
-        ? payload.error.message
-        : '请求失败';
-    throw new ApiError(message, response.status);
+    const error = isRecord(payload) && isRecord(payload.error) ? payload.error : null;
+    if (
+      response.status === 401 &&
+      error?.code !== 'INVALID_CREDENTIALS' &&
+      error?.code !== 'INVALID_CURRENT_PASSWORD'
+    )
+      window.dispatchEvent(new Event('catchnet:unauthorized'));
+    const message = typeof error?.message === 'string' ? error.message : '请求失败';
+    throw new ApiError(
+      message,
+      response.status,
+      typeof error?.code === 'string' ? error.code : undefined,
+    );
   }
   return payload as T;
 }
 
 export function toUserMessage(cause: unknown, fallback: string): string {
-  if (cause instanceof ApiError) return cause.message;
-  return cause instanceof Error ? cause.message : fallback;
+  return displayUserTerms(cause instanceof Error ? cause.message : fallback);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

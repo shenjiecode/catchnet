@@ -8,19 +8,23 @@ import type {
   RunSummary,
   WorkspaceResponse,
 } from '../../../shared/types';
+import { displayUserTerms } from '../../../shared/assistant-presentation';
 import { requestJson, toUserMessage } from '../../api';
 import { AppLink } from '../../app/navigation';
 import { useResource } from '../../app/resource';
 import { AsyncRegion } from '../../components/AsyncRegion';
+import { AppMessageFeedback } from '../../components/AppMessageProvider';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { Field } from '../../components/FormControls';
 import { PageHeading } from '../../components/PageHeading';
 import { StatusLabel } from '../../components/StatusLabel';
+import { StopRequestButton } from '../../components/StopRequestButton';
+import { diagnosePreparation } from '../../../shared/run-diagnostics';
 import type { ProjectDetailResponse } from '../../project-types';
 
 type TestPageData = {
   detail: ProjectDetailResponse;
-  readiness: ConsoleReadinessSnapshot;
+  readiness: ConsoleReadinessSnapshot | null;
   current: RunSummary | null;
   queue: OperationsQueueItem[];
   runs: RunSummary[];
@@ -36,6 +40,21 @@ type PendingRequest =
       initialization: boolean;
     };
 
+function readAssistantHandoff(
+  projectId: string,
+): { projectId: string; initialization: boolean } | null {
+  try {
+    const value = JSON.parse(
+      sessionStorage.getItem('catchnet:assistant-test-handoff') ?? 'null',
+    ) as { projectId?: unknown; initialization?: unknown } | null;
+    return value?.projectId === projectId && typeof value.initialization === 'boolean'
+      ? { projectId, initialization: value.initialization }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 const loadError = (cause: unknown) => toUserMessage(cause, '测试状态读取失败');
 
 export function ProjectTestPage({ projectId }: { projectId: string }) {
@@ -43,7 +62,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
     async (signal: AbortSignal): Promise<TestPageData> => {
       const [detail, readiness, current, queue, runs, workspace] = await Promise.all([
         requestJson<ProjectDetailResponse>(`/api/projects/${projectId}`, { signal }),
-        requestJson<{ readiness: ConsoleReadinessSnapshot }>(
+        requestJson<{ readiness: ConsoleReadinessSnapshot | null }>(
           `/api/projects/${projectId}/readiness/status`,
           { signal },
         ),
@@ -68,7 +87,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
     [projectId],
   );
   const resource = useResource(`project-test:${projectId}`, load, loadError);
-  const [showIdle, setShowIdle] = useState(false);
+  const [showIdle, setShowIdle] = useState(() => readAssistantHandoff(projectId) !== null);
   const [pendingRequest, setPendingRequest] = useState<PendingRequest | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -88,7 +107,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
   }, [resource.reload]);
 
   useEffect(() => {
-    setShowIdle(false);
+    setShowIdle(readAssistantHandoff(projectId) !== null);
     setPendingRequest(null);
     setMessage('');
     setActionError('');
@@ -122,7 +141,7 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
       }
       setPendingRequest(null);
       setShowIdle(false);
-      setMessage('测试请求已进入全局顺序队列。');
+      setMessage('测试请求已进入项目队列。');
       resource.reload();
     } catch (cause) {
       setActionError(toUserMessage(cause, '测试请求提交失败'));
@@ -135,12 +154,29 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
     <section className="page-content project-test-page">
       <PageHeading title="测试" scope="当前项目" />
       <div className="page-body test-page-layout">
-        {message && <p className="notice notice-success">{message}</p>}
-        {actionError && (
-          <p className="notice notice-error" role="alert">
-            {actionError}
-          </p>
-        )}
+        <button
+          className="button button-secondary"
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            setActionError('');
+            void requestJson<{ status: string; message: string }>(
+              `/api/projects/${projectId}/check-for-test`,
+              { method: 'POST', body: '{}' },
+            )
+              .then((result) => {
+                if (result.status === 'failed') setActionError(result.message);
+                else setMessage(result.message);
+                resource.reload();
+              })
+              .catch((cause) => setActionError(toUserMessage(cause, '检查待测提交失败')))
+              .finally(() => setBusy(false));
+          }}
+        >
+          检查待测提交
+        </button>
+        <AppMessageFeedback success={message} error={actionError} />
         {data && resource.error && (
           <p className="stale-notice" role="status">
             自动刷新失败，继续显示最后可信状态：{resource.error}
@@ -151,6 +187,54 @@ export function ProjectTestPage({ projectId }: { projectId: string }) {
           error={!data ? resource.error : ''}
           onRetry={resource.reload}
         >
+          {data?.queue.map((item) => {
+            const problem = diagnosePreparation(item);
+            return (
+              problem && (
+                <section
+                  className="content-block"
+                  key={`preparation-${item.queueId}`}
+                  aria-label={`请求 ${item.queueId} 准备详情`}
+                >
+                  <h2>请求 #{item.queueId} · 尚无测试结论</h2>
+                  <p>{problem.message}</p>
+                  <p>
+                    请求种类：{item.requestKind} · 首次观察：{problem.firstObservedAt ?? '未知'} ·
+                    最近观察：{problem.lastObservedAt ?? '未知'}
+                  </p>
+                  {item.requestKind === 'manual-merge-source' && (
+                    <p>
+                      此请求涉及来源分支合并；已准备提交 {item.preparedMergeCommit ?? '未记录'}
+                      ，已固定 target {item.resolvedTargetCommit ?? '未知'}。请先核对原请求的 Git
+                      事实，再决定是否新建合并请求。
+                    </p>
+                  )}
+                  <AppLink to={{ name: 'project-readiness', projectId }}>重新检查项目条件</AppLink>
+                  <AppLink to={{ name: 'project-settings', projectId, section: 'environment' }}>
+                    查看项目环境配置
+                  </AppLink>
+                </section>
+              )
+            );
+          })}
+          {data &&
+            data.queue
+              .filter((item) => item.status === 'queued' || item.status === 'running')
+              .map((item) => (
+                <div key={item.queueId} className="content-block">
+                  <p>
+                    请求 #{item.queueId} · {item.runId ?? '尚未创建测试记录'}
+                  </p>
+                  <StopRequestButton
+                    projectId={projectId}
+                    queueId={item.queueId}
+                    runId={item.runId}
+                    queued={item.status === 'queued'}
+                    requested={item.stopRequestedAt}
+                    onChanged={resource.reload}
+                  />
+                </div>
+              ))}
           {data && (
             <TestState
               projectId={projectId}
@@ -195,7 +279,7 @@ function TestState({
   const completed = data.runs.find((run) => run.status !== 'running' && run.status !== 'queued');
   if (data.current) {
     const workspaceCurrent =
-      data.workspace.activeRun?.project.projectId === projectId ? data.workspace.activeRun : null;
+      data.workspace.activeRuns.find((item) => item.project.projectId === projectId) ?? null;
     return <RunningState projectId={projectId} run={data.current} workspace={workspaceCurrent} />;
   }
   if (pending) {
@@ -205,8 +289,8 @@ function TestState({
     return (
       <QueuedState
         item={pending}
-        position={workspaceQueue?.position ?? null}
-        activeProject={data.workspace.activeRun?.project.displayName ?? null}
+        position={workspaceQueue?.projectPosition ?? null}
+        waitingReason={workspaceQueue?.waitingReason ?? '等待调度'}
       />
     );
   }
@@ -224,9 +308,26 @@ function IdleState({
   onRequest: (request: PendingRequest) => void;
 }) {
   const [mode, setMode] = useState<'current' | 'merge'>('current');
-  const [request, setRequest] = useState('');
+  const [handoff] = useState(() => {
+    try {
+      const value = JSON.parse(
+        sessionStorage.getItem('catchnet:assistant-test-handoff') ?? 'null',
+      ) as { projectId?: string; initialization?: boolean } | null;
+      return value?.projectId === data.detail.project.projectId ? value : null;
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    if (handoff) sessionStorage.removeItem('catchnet:assistant-test-handoff');
+  }, [handoff]);
+  const [request, setRequest] = useState(
+    handoff?.initialization
+      ? '根据固定源码、已保存准备方案和现有场景建立或维护长期测试基线；分别记录设计、执行及通过范围。'
+      : '',
+  );
   const [sourceRef, setSourceRef] = useState('');
-  const [initialization, setInitialization] = useState(false);
+  const [initialization, setInitialization] = useState(handoff?.initialization === true);
   const [confirmed, setConfirmed] = useState(false);
   const blockers = readinessBlockers(data);
   const disabled = blockers.length > 0;
@@ -254,7 +355,6 @@ function IdleState({
           <span>空闲</span>
           <div>
             <h2 id="test-request-title">发起测试</h2>
-            <p>请求确认后进入全局顺序队列，不会立即并行执行。</p>
           </div>
         </div>
         <div className="request-mode" role="group" aria-label="测试请求类型">
@@ -308,6 +408,11 @@ function IdleState({
             />
             首次初始化测试
           </label>
+          <p>
+            首次初始化使用各角色模型支持的最高思考等级：深读项目与业务流程 → 侦察实际环境 →
+            建立整体场景基线 → 按审批策略验证并审核归档。准备方案中的
+            Mock、身份与外联限制会传递到测试；设计、可执行和已通过分别记录。日常测试不重复初始化。
+          </p>
           <button
             className="button"
             type="submit"
@@ -327,29 +432,26 @@ function IdleState({
 function QueuedState({
   item,
   position,
-  activeProject,
+  waitingReason,
 }: {
   item: OperationsQueueItem;
   position: number | null;
-  activeProject: string | null;
+  waitingReason: string;
 }) {
-  const waiting =
-    item.status === 'waiting_archive'
-      ? '等待当前测试完成归档与索引'
-      : activeProject
-        ? `全局执行槽正由 ${activeProject} 使用`
-        : '等待调度器按 FIFO 顺序认领';
+  const waiting = item.status === 'waiting_archive' ? '等待当前测试完成归档与索引' : waitingReason;
   return (
     <section className="test-focus-state queued-state" aria-labelledby="queued-title">
-      <div className="state-kicker">等待队列</div>
+      <div className="state-kicker">{item.status === 'running' ? '准备目标' : '等待队列'}</div>
       <div
         className="queue-position"
-        aria-label={position ? `队列第 ${position} 位` : '队列位置读取中'}
+        aria-label={position ? `项目内第 ${position} 位` : '项目内位置读取中'}
       >
         {position ?? '—'}
       </div>
       <div>
-        <h2 id="queued-title">测试请求正在等待</h2>
+        <h2 id="queued-title">
+          {item.status === 'running' ? '正在准备测试目标' : '测试请求正在等待'}
+        </h2>
         <p>{item.request}</p>
         <dl className="fact-list">
           <Fact label="请求类型" value={requestKindLabel(item.requestKind)} />
@@ -369,7 +471,7 @@ function RunningState({
 }: {
   projectId: string;
   run: RunSummary;
-  workspace: WorkspaceResponse['activeRun'];
+  workspace: WorkspaceResponse['activeRuns'][number] | null;
 }) {
   const stages = stageState(run);
   const activities = (run.activities ?? []).slice(-6).reverse();
@@ -426,7 +528,7 @@ function RunningState({
           <ActivityList activities={activities} />
           {(run.blockingReasons ?? []).map((reason) => (
             <p className="notice notice-warning" key={reason}>
-              {reason}
+              {displayUserTerms(reason)}
             </p>
           ))}
         </section>
@@ -452,7 +554,11 @@ function CompletedState({
       <div>
         <StatusLabel tone={tone}>{label}</StatusLabel>
         <h2 id="completed-title">{run.request}</h2>
-        <p>{run.errorMessage || `固定提交 ${shortSha(run.targetCommit)} 的测试已经结束。`}</p>
+        <p>
+          {displayUserTerms(
+            run.errorMessage || `版本 ${shortSha(run.targetCommit)} 的测试已经结束。`,
+          )}
+        </p>
         <div className="page-actions">
           <AppLink
             className="button inline-button"
@@ -482,7 +588,7 @@ function TestContext({ data, blockers }: { data: TestPageData; blockers: string[
         <Fact label="项目" value={data.detail.project.displayName} />
         <Fact label="环境" value={data.detail.configuration.baseUrl || '未配置'} />
         <Fact label="场景分支" value={data.detail.configuration.scenarioBranch} mono />
-        <Fact label="运行准备" value={readinessLabel(data.readiness.status)} />
+        <Fact label="运行准备" value={readinessLabel(data.readiness?.status ?? 'not_checked')} />
       </dl>
       {blockers.length > 0 && (
         <div className="readiness-blockers">
@@ -511,7 +617,7 @@ function ActivityList({ activities }: { activities: RunActivity[] }) {
       {activities.map((activity, index) => (
         <li key={`${activity.at}:${activity.code ?? activity.kind}:${index}`}>
           <time dateTime={activity.at}>{formatDate(activity.at)}</time>
-          <span>{activity.message}</span>
+          <span>{displayUserTerms(activity.message)}</span>
         </li>
       ))}
     </ol>
@@ -524,10 +630,10 @@ function stageState(
   const labels = [
     '排队',
     '准备目标',
-    'Main · 规划',
-    'Runner',
-    'Reviewer',
-    'Main · 最终汇总',
+    '制定测试计划',
+    '执行测试',
+    '复核测试结果',
+    '整理测试报告',
     '数据清理',
     '归档与索引',
   ];
@@ -563,11 +669,13 @@ function cleanupCompleted(activities: RunActivity[] | undefined): boolean {
 function readinessBlockers(data: TestPageData): string[] {
   const blockers: string[] = [];
   if (data.detail.project.status === 'paused') blockers.push('项目已暂停');
-  if (data.readiness.status !== 'ready') {
-    const failed = data.readiness.checks
+  if (data.readiness?.status !== 'ready') {
+    const failed = (data.readiness?.checks ?? [])
       .filter((check) => check.status !== 'ok')
       .map((check) => `${check.label}：${check.message}`);
-    blockers.push(...(failed.length ? failed : [readinessLabel(data.readiness.status)]));
+    blockers.push(
+      ...(failed.length ? failed : [readinessLabel(data.readiness?.status ?? 'not_checked')]),
+    );
   }
   return blockers;
 }
@@ -599,11 +707,11 @@ function requestKindLabel(kind: OperationsQueueItem['requestKind']) {
 function roleLabel(phase: RunPhase) {
   return {
     preparing: '准备目标',
-    'main-a': 'Main · 规划',
-    runner: 'Runner',
-    reviewer: 'Reviewer',
-    'main-b': 'Main · 最终汇总',
-    finalizing: 'Harness 收尾',
+    'main-a': '制定测试计划',
+    runner: '执行测试',
+    reviewer: '复核测试结果',
+    'main-b': '整理测试报告',
+    finalizing: '测试收尾',
     completed: '已完成',
     failed: '执行失败',
     interrupted: '已中断',

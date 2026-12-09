@@ -1,23 +1,26 @@
 import type Database from 'better-sqlite3';
 
-import { createProjectTestRequestQueue, type TestRequestRecord } from './queue.js';
+import {
+  configureProjectQueueConcurrency,
+  createProjectTestRequestQueue,
+  type TestRequestRecord,
+} from './queue.js';
 
 const CURSOR_KEY = 'last_scheduled_project_id';
 
-/** One global execution slot with a persisted round-robin cursor across active projects. */
-export function createProjectQueueCoordinator(database: Database.Database): {
+/** Bounded execution slots with a persisted round-robin cursor across active projects. */
+export function createProjectQueueCoordinator(
+  database: Database.Database,
+  maxConcurrentProjects = 2,
+): {
   claimNext(): TestRequestRecord | null;
+  setLimit(limit: number): void;
 } {
+  let currentLimit = maxConcurrentProjects;
+  configureProjectQueueConcurrency(database, maxConcurrentProjects);
   return {
     claimNext() {
       return database.transaction(() => {
-        if (
-          database
-            .prepare("SELECT 1 FROM test_request_queue WHERE status = 'running' LIMIT 1")
-            .get()
-        ) {
-          return null;
-        }
         const allProjects = database
           .prepare('SELECT project_id FROM projects ORDER BY created_at, project_id')
           .all() as Array<{ project_id: string }>;
@@ -33,7 +36,7 @@ export function createProjectQueueCoordinator(database: Database.Database): {
                    )
                    AND NOT EXISTS (
                      SELECT 1 FROM test_request_queue q
-                     WHERE q.project_id = p.project_id AND q.status = 'waiting_archive'
+                     WHERE q.project_id = p.project_id AND q.status IN ('running', 'waiting_archive')
                    )`,
               )
               .all() as Array<{ project_id: string }>
@@ -48,6 +51,27 @@ export function createProjectQueueCoordinator(database: Database.Database): {
           const index = (previousIndex + offset) % allProjects.length;
           const projectId = allProjects[index].project_id;
           if (!eligible.has(projectId)) continue;
+          const runtimeSchema = Boolean(
+            database
+              .prepare(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_resource_ledger'",
+              )
+              .get(),
+          );
+          if (runtimeSchema) {
+            const candidate = database
+              .prepare(
+                `SELECT execution_location_id AS locationId, execution_location_revision AS revision
+              FROM test_request_queue WHERE project_id = ? AND status = 'queued' ORDER BY queue_id LIMIT 1`,
+              )
+              .get(projectId) as { locationId: string | null; revision: number | null } | undefined;
+            if (
+              !candidate?.locationId ||
+              !candidate.revision ||
+              !locationHasCapacity(database, candidate.locationId, candidate.revision, currentLimit)
+            )
+              continue;
+          }
           const claimed = createProjectTestRequestQueue(database, projectId).claimNext();
           if (!claimed) continue;
           const now = new Date().toISOString();
@@ -63,5 +87,61 @@ export function createProjectQueueCoordinator(database: Database.Database): {
         return null;
       })();
     },
+    setLimit(limit) {
+      configureProjectQueueConcurrency(database, limit);
+      currentLimit = limit;
+    },
   };
+}
+
+export function locationHasCapacity(
+  database: Database.Database,
+  locationId: string,
+  revision: number,
+  globalLimit: number,
+): boolean {
+  const running = (
+    database
+      .prepare("SELECT count(*) AS count FROM test_request_queue WHERE status = 'running'")
+      .get() as { count: number }
+  ).count;
+  const unknown = (
+    database
+      .prepare(
+        `SELECT count(*) AS count FROM execution_resource_ledger l
+    WHERE l.occupies_slot = 1 AND l.state <> 'released' AND (l.queue_id IS NULL OR NOT EXISTS
+      (SELECT 1 FROM test_request_queue q WHERE q.queue_id = l.queue_id AND q.status = 'running'))`,
+      )
+      .get() as { count: number }
+  ).count;
+  if (running + unknown >= globalLimit) return false;
+  const local = locationId.startsWith('local:');
+  let capacity = globalLimit;
+  if (!local) {
+    const serverId = locationId.slice('server:'.length);
+    const server = database
+      .prepare(
+        'SELECT revision, capacity, health_status FROM execution_servers WHERE server_id = ?',
+      )
+      .get(serverId) as { revision: number; capacity: number; health_status: string } | undefined;
+    if (!server || server.revision !== revision || server.health_status !== 'ready') return false;
+    capacity = server.capacity;
+  }
+  const active = (
+    database
+      .prepare(
+        "SELECT count(*) AS count FROM test_request_queue WHERE status = 'running' AND execution_location_id = ?",
+      )
+      .get(locationId) as { count: number }
+  ).count;
+  const retained = (
+    database
+      .prepare(
+        `SELECT count(*) AS count FROM execution_resource_ledger l WHERE l.execution_location_id = ?
+    AND l.occupies_slot = 1 AND l.state <> 'released' AND (l.queue_id IS NULL OR NOT EXISTS
+      (SELECT 1 FROM test_request_queue q WHERE q.queue_id = l.queue_id AND q.status = 'running'))`,
+      )
+      .get(locationId) as { count: number }
+  ).count;
+  return active + retained < capacity;
 }

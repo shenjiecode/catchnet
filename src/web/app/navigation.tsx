@@ -2,15 +2,30 @@ import { createContext, useContext, useEffect, type MouseEvent, type ReactNode }
 
 import type { AppRoute } from './route';
 import { appPath } from './route';
+import type { ConfirmOptions } from '../components/AppDialogProvider';
 
 export type NavigableRoute = Exclude<AppRoute, { name: 'not-found' }>;
+export type NavigationBlocker = () => ConfirmOptions | false | null;
 
 type NavigationContextValue = {
-  navigate: (target: NavigableRoute | string, options?: { replace?: boolean }) => void;
-  registerBlocker: (blocker: () => boolean) => () => void;
+  navigate: (
+    target: NavigableRoute | string,
+    options?: { replace?: boolean; preserveScope?: string },
+  ) => void;
+  registerBlocker: (blocker: NavigationBlocker, scope?: string) => () => void;
 };
 
 const NavigationContext = createContext<NavigationContextValue | null>(null);
+const BlockerScope = createContext<string | undefined>(undefined);
+export function NavigationBlockerScope({
+  scope,
+  children,
+}: {
+  scope: string;
+  children: ReactNode;
+}) {
+  return <BlockerScope.Provider value={scope}>{children}</BlockerScope.Provider>;
+}
 
 export function NavigationProvider({
   navigate,
@@ -29,11 +44,13 @@ export function AppLink({
   children,
   className,
   current,
+  'aria-label': ariaLabel,
 }: {
   to: NavigableRoute;
   children: ReactNode;
   className?: string;
   current?: boolean;
+  'aria-label'?: string;
 }) {
   const navigation = useNavigation();
   const href = appPath(to);
@@ -43,11 +60,11 @@ export function AppLink({
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
+      event.shiftKey
     ) {
       return;
     }
+    // Alt-click otherwise downloads the HTML document instead of opening this menu.
     event.preventDefault();
     navigation.navigate(to);
   };
@@ -56,6 +73,7 @@ export function AppLink({
       className={className}
       href={href}
       aria-current={current ? 'page' : undefined}
+      aria-label={ariaLabel}
       onClick={onClick}
     >
       {children}
@@ -69,10 +87,11 @@ export function useNavigation(): NavigationContextValue {
   return value;
 }
 
-export function useNavigationBlocker(blocker: (() => boolean) | null): void {
+export function useNavigationBlocker(blocker: NavigationBlocker | null): void {
   const { registerBlocker } = useNavigation();
+  const scope = useContext(BlockerScope);
   useEffect(() => {
     if (!blocker) return;
-    return registerBlocker(blocker);
-  }, [blocker, registerBlocker]);
+    return registerBlocker(blocker, scope);
+  }, [blocker, registerBlocker, scope]);
 }

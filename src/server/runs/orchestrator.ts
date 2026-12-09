@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { appendScreenshotLabels } from './screenshot-inspection.js';
 import type { Logger } from 'pino';
 import { Type } from 'typebox';
@@ -57,7 +57,7 @@ import {
   createRunnerEvidenceTools,
   type RunEvidenceStore,
 } from './evidence.js';
-import { createProviderAdapter, type ProviderAdapter } from './provider.js';
+import { createProviderAdapter, ProviderError, type ProviderAdapter } from './provider.js';
 import { createIssueCandidateController, createRunHistoryTool } from './run-history.js';
 import { createScenarioProgressController, type ProgressScenario } from './scenario-progress.js';
 import { scenarioReviewSummary } from './scenario-review-summary.js';
@@ -76,6 +76,11 @@ import { SourceReadStore, sourceHash, type SourceStage } from './source-reads.js
 import type { TargetSearchResult } from './change-evidence.js';
 import { createTestDataManager, createTestDataTools, type TestDataManager } from './test-data.js';
 import { createControlledHttpTools } from './controlled-http.js';
+import {
+  collectRunCapabilities,
+  type EnvironmentObservation,
+  type RunCapabilities,
+} from './capabilities.js';
 import {
   createRoleInstructionLoader,
   RoleInstructionError,
@@ -106,10 +111,17 @@ const TEST_ASSET_PREFIXES = [
   'docs/scenario-testing/reports/',
 ] as const;
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
-const SENSITIVE_PATH =
-  /(^|\/)(?:\.env(?:\.|$)|.*(?:secret|credential|password|token|private[-_]?key|key\.txt).*)/i;
+import { SENSITIVE_SOURCE_PATH as SENSITIVE_PATH } from './source-reads.js';
 
 export interface RunOrchestratorOptions {
+  environmentRecommendation?: {
+    sourceCommit: string;
+    summary: string;
+    record: (value: { runId: string; targetCommit: string; reason: string }) => void;
+  };
+  browserAllowedOrigins?: readonly string[];
+  capabilityConfiguration?: RunCapabilities['configuration'];
+  checkEnvironment?: (baseUrl: string, signal?: AbortSignal) => Promise<EnvironmentObservation>;
   configuration: ConfigurationStore;
   repository: RepositoryService;
   indexer?: RepositoryIndexer;
@@ -119,6 +131,8 @@ export interface RunOrchestratorOptions {
   sessions?: AgentSessionFactory;
   commandRunner?: ControlledCommandRunner;
   commandSessionFactory?: RunCommandSessionFactory;
+  runtimeEnvironmentFactory?: RunRuntimeEnvironmentFactory;
+  testPreparation?: RunContext['testPreparation'];
   browser?: BrowserMcpAdapter;
   oss?: OssAdapter;
   testData?: TestDataManager;
@@ -131,7 +145,25 @@ export interface RunOrchestratorOptions {
   roleInstructions?: RoleInstructionLoader;
 }
 
+export type RunRuntimeEnvironmentOwner = {
+  baseUrl: string | null;
+  browserAvailable: boolean;
+  sensitiveValues?: readonly string[];
+  preparationResults?: RunContext['preparationResults'];
+  close(): Promise<void>;
+};
+export type RunRuntimeEnvironmentFactory = (input: {
+  repository: GitRepository;
+  runId: string;
+  targetCommit: string;
+  scenarioPatch?: string;
+  signal?: AbortSignal;
+  onExitUnconfirmed?: () => void;
+}) => Promise<RunRuntimeEnvironmentOwner>;
+
 export type RunCommandSessionFactory = (input: {
+  signal?: AbortSignal;
+  onExitUnconfirmed?: () => void;
   repository: GitRepository;
   runId: string;
   targetCommit: string;
@@ -139,6 +171,8 @@ export type RunCommandSessionFactory = (input: {
 }) => Promise<ControlledCommandSession>;
 
 export interface RunOrchestrator {
+  canStop(runId: string): boolean;
+  requestStop(runId: string, requestedAt?: string): boolean;
   start(input: RunInput): Promise<RunSummary>;
   run(input: RunInput): Promise<RunDetail>;
   wait(runId: string): Promise<RunDetail | null>;
@@ -197,6 +231,67 @@ class DefaultRunOrchestrator implements RunOrchestrator {
   private readonly now: () => Date;
   private readonly id: () => string;
 
+  canStop(runId: string): boolean {
+    const state = this.runs.get(runId);
+    return (
+      !state ||
+      (!state.completionCommitted && !['completed', 'failed', 'interrupted'].includes(state.status))
+    );
+  }
+
+  requestStop(runId: string, requestedAt = this.now().toISOString()): boolean {
+    const state = this.runs.get(runId);
+    if (!state || !this.canStop(runId)) return false;
+    if (!state.stopRequestedAt) {
+      state.stopRequestedAt = requestedAt;
+      state.stopReason = 'user_requested';
+      this.setPhase(
+        state,
+        state.phase,
+        '管理员请求停止；等待执行资源退出及 Harness 收尾',
+        'warning',
+      );
+      state.stopController?.abort();
+    }
+    return true;
+  }
+
+  private assertNotStopped(): void {
+    if (this.activeRun?.stopController?.signal.aborted) throw new Error('管理员已请求停止本次测试');
+  }
+
+  private async closeStoppedResource(close: () => Promise<void>): Promise<void> {
+    // Retain the Run/queue slot until the owner confirms exit. Never treat a timeout
+    // or a rejected Docker/extension shutdown as confirmation that work has stopped.
+    for (;;) {
+      const state = this.activeRun;
+      const timer = setTimeout(() => {
+        if (state)
+          this.setPhase(
+            state,
+            state.phase,
+            '停止收尾尚未确认资源退出，继续保留执行名额',
+            'warning',
+          );
+      }, 30_000);
+      try {
+        await close();
+        return;
+      } catch {
+        if (state)
+          this.setPhase(
+            state,
+            state.phase,
+            '资源退出核对失败；保留名额并重试所属资源收尾',
+            'warning',
+          );
+      } finally {
+        clearTimeout(timer);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30_000));
+    }
+  }
+
   constructor(
     private readonly options: RunOrchestratorOptions,
     private readonly sessions: AgentSessionFactory,
@@ -241,8 +336,10 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         currentScenario: null,
         scenarioProgress: { completed: 0, total: 0 },
         activities: [{ at: startedAt, message: 'Run 已创建，等待准备', kind: 'phase' }],
+        telemetry: { stages: [{ phase: 'preparing', startedAt, finishedAt: null }], sessions: [] },
         blockingReasons: [],
         updatedAt: startedAt,
+        stopController: new AbortController(),
       };
       this.runs.set(runId, state);
       this.activeRun = state;
@@ -318,34 +415,41 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       const workspace = this.workspaceStore.open(runId, 'running');
       const artifacts = await workspace.list();
       const timestamp = this.now().toISOString();
+      const saved = this.options.recoveryStore?.get(runId);
+      const checkpoint = this.options.recoveryStore?.readCheckpoint?.(runId);
       const state: RunState = {
+        ...checkpoint,
         runId,
         status: 'interrupted',
         phase: 'interrupted',
         result: null,
-        trigger: 'manual',
-        request: '',
-        baseCommit: null,
-        targetCommit: null,
-        includedCommits: [],
-        startedAt: timestamp,
+        trigger: checkpoint?.trigger ?? 'manual',
+        request: checkpoint?.request ?? '',
+        baseCommit: checkpoint?.baseCommit ?? null,
+        targetCommit: checkpoint?.targetCommit ?? null,
+        includedCommits: checkpoint?.includedCommits ?? [],
+        startedAt: checkpoint?.startedAt ?? timestamp,
         finishedAt: timestamp,
         errorMessage: '进程重启时 Run 尚在 running 目录，未恢复 Agent 会话',
         artifactNames: Object.keys(artifacts),
         completedDirectory: null,
         runningDirectory: workspace.runningDirectory,
-        evidence: [],
+        evidence: checkpoint?.evidence ?? [],
+        ...(saved ?? {}),
       };
       this.runs.set(runId, state);
-      this.options.recoveryStore?.record(toSummary(state), {
-        interruptedAt: timestamp,
-        runningDirectory: workspace.runningDirectory,
-      });
+      if (!saved) {
+        this.options.recoveryStore?.record(toSummary(state), {
+          interruptedAt: timestamp,
+          runningDirectory: workspace.runningDirectory,
+        });
+      }
     }
   }
 
   private async execute(state: RunState, workspace: RunWorkspace, input: RunInput): Promise<void> {
     let cleanupDone = false;
+    let runtimeOwner: RunRuntimeEnvironmentOwner | undefined;
     const finishCleanup = async () => {
       if (cleanupDone) return;
       cleanupDone = true;
@@ -355,6 +459,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       state.status = 'running';
       this.setPhase(state, 'preparing', '正在固定 base、target 和提交范围');
       const prepared = await this.prepareRun(state, input);
+      this.assertNotStopped();
       const history = await this.readHistoryIssues(state.runId);
       const context: RunContext = {
         runId: state.runId,
@@ -371,6 +476,10 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         historyIssuesAvailable: history.available,
         evidence: [],
         blockingReasons: [],
+        runtimeBaseUrl: null,
+        testPreparation: this.options.testPreparation
+          ? structuredClone(this.options.testPreparation)
+          : undefined,
         browserRequired: false,
         scenarioMode: this.options.configuration.getRepository().scenarioMode,
         initialization: input.initialization === true,
@@ -381,6 +490,47 @@ class DefaultRunOrchestrator implements RunOrchestrator {
             (value): value is string => Boolean(value),
           ),
       });
+
+      const registerRuntimeSecrets = (owner: RunRuntimeEnvironmentOwner | undefined) => {
+        context.preparationResults = structuredClone(owner?.preparationResults ?? []);
+        for (const value of owner?.sensitiveValues ?? []) {
+          evidenceStore.registerSensitiveValue?.(value);
+        }
+      };
+
+      runtimeOwner = this.options.runtimeEnvironmentFactory
+        ? await this.options.runtimeEnvironmentFactory({
+            repository: prepared.repository,
+            runId: context.runId,
+            targetCommit: context.targetCommit,
+            signal: state.stopController?.signal,
+            onExitUnconfirmed: () =>
+              this.setPhase(
+                state,
+                state.phase,
+                '应用运行资源尚未确认退出；继续保留名额并核对',
+                'warning',
+              ),
+          })
+        : undefined;
+      registerRuntimeSecrets(runtimeOwner);
+
+      context.runtimeBaseUrl =
+        runtimeOwner?.baseUrl ??
+        (this.options.configuration.getRepository().baseUrl.trim() || null);
+
+      context.capabilities = await collectRunCapabilities({
+        runId: context.runId,
+        baseUrl: runtimeOwner?.baseUrl ?? this.options.configuration.getRepository().baseUrl,
+        browserConfigured:
+          (runtimeOwner?.browserAvailable ?? true) && (this.options.browser?.isEnabled() ?? false),
+        testData: this.options.testData ?? createTestDataManager(),
+        configuration: this.options.capabilityConfiguration,
+        checkEnvironment: this.options.checkEnvironment,
+        signal: state.stopController?.signal,
+        now: this.now,
+      });
+      this.assertNotStopped();
 
       if (context.initialization)
         await this.assessInitializationPreflight(context, prepared.repository);
@@ -411,10 +561,45 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         await this.finishScenarioReviewRun(state, workspace, context, closure);
         return;
       }
-      let runnerCleanup: { uploaded: boolean; uploadFailed: boolean } = {
-        uploaded: false,
-        uploadFailed: false,
-      };
+      const scenarioPatch = await readOptionalScenarioPatch(workspace);
+      if (scenarioPatch !== undefined && this.options.runtimeEnvironmentFactory) {
+        // The planning environment uses only the immutable target. Recreate it from
+        // the validated Run source before execution so the scenario patch never
+        // enters the reusable image while the tested application and command
+        // session observe the same source tree.
+        if (runtimeOwner) await runtimeOwner.close();
+        runtimeOwner = undefined;
+        runtimeOwner = await this.options.runtimeEnvironmentFactory({
+          repository: prepared.repository,
+          runId: context.runId,
+          targetCommit: context.targetCommit,
+          scenarioPatch,
+          signal: state.stopController?.signal,
+          onExitUnconfirmed: () =>
+            this.setPhase(
+              state,
+              state.phase,
+              '应用运行资源尚未确认退出；继续保留名额并核对',
+              'warning',
+            ),
+        });
+        registerRuntimeSecrets(runtimeOwner);
+        context.runtimeBaseUrl =
+          runtimeOwner.baseUrl ??
+          (this.options.configuration.getRepository().baseUrl.trim() || null);
+        context.capabilities = await collectRunCapabilities({
+          runId: context.runId,
+          baseUrl: runtimeOwner.baseUrl ?? this.options.configuration.getRepository().baseUrl,
+          browserConfigured:
+            runtimeOwner.browserAvailable && (this.options.browser?.isEnabled() ?? false),
+          testData: this.options.testData ?? createTestDataManager(),
+          configuration: this.options.capabilityConfiguration,
+          checkEnvironment: this.options.checkEnvironment,
+          signal: state.stopController?.signal,
+          now: this.now,
+        });
+        this.assertNotStopped();
+      }
       try {
         if (context.initialization) {
           await this.runRunner(
@@ -437,7 +622,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         }
       } finally {
         try {
-          runnerCleanup = await this.finishRunner(state, workspace, context, evidenceStore);
+          await this.finishRunner(state, workspace, context, evidenceStore);
         } catch (error) {
           this.addBlockingReason(context, `Runner 收尾失败：${safeMessage(error)}`);
           await this.appendExecutionNotes(workspace, [
@@ -462,9 +647,6 @@ class DefaultRunOrchestrator implements RunOrchestrator {
           'Reviewer 未读取截图 evidence，无法完成独立视觉审核。',
         ]);
       }
-      if (runnerCleanup.uploaded && !runnerCleanup.uploadFailed) {
-        await this.cleanupRetainedEvidence(workspace, context, evidenceStore);
-      }
       const patchBeforeFinalMain = await readOptionalScenarioPatch(workspace);
       await this.runMainB(state, workspace, context);
       await this.validateInitializationFinalPatch(
@@ -480,6 +662,8 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       this.setPhase(state, 'finalizing', '正在校验最终报告并准备归档');
       await finishCleanup();
       const report = await this.validateFinalReport(state, workspace, context);
+      this.assertNotStopped();
+      state.completionCommitted = true;
       await workspace.finalize();
       state.result = report.result;
       state.status = 'completed';
@@ -506,7 +690,27 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       this.markExecutionFailure(state, error);
     } finally {
       await finishCleanup();
+      if (runtimeOwner) {
+        try {
+          await runtimeOwner.close();
+        } catch {
+          state.errorMessage = [state.errorMessage, '应用运行资源清理失败或状态未知']
+            .filter(Boolean)
+            .join('；');
+        }
+      }
       await this.options.repository.cleanWorkspace().catch(() => undefined);
+      if (state.stopRequestedAt && !state.completionCommitted) {
+        state.status = 'interrupted';
+        state.result = null;
+        state.errorMessage = '管理员已停止测试；已执行操作保留，清理状态以实际回执为准';
+        this.setPhase(state, 'interrupted', state.errorMessage, 'warning');
+        state.finishedAt = this.now().toISOString();
+        state.artifactNames = Object.keys(await workspace.list());
+        this.options.recoveryStore?.record(toSummary(state), {
+          runningDirectory: workspace.runningDirectory,
+        });
+      }
       if (this.activeRun === state) this.activeRun = undefined;
     }
   }
@@ -576,6 +780,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
   ): Promise<void> {
     this.setPhase(state, 'main-a', 'Main · 规划正在分析变更并选择场景');
     const tools = [
+      ...this.environmentRecommendationTools(context),
       ...createTargetContextTools(
         this.targetToolOptions(
           repository,
@@ -641,8 +846,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     context: RunContext,
     repository: GitRepository,
   ): Promise<void> {
-    const config = this.options.configuration.getRepository();
-    if (!isValidTestEnvironmentUrl(config.baseUrl.trim())) {
+    if (!context.runtimeBaseUrl || !isValidTestEnvironmentUrl(context.runtimeBaseUrl)) {
       this.addBlockingReason(context, '初始化所需的非生产测试环境基础 URL 未配置或无效');
     }
     try {
@@ -673,6 +877,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     let patchWriteAttempted = false;
     let patchWriteSucceeded = false;
     const tools = [
+      ...this.environmentRecommendationTools(context),
       ...createTargetContextTools(
         this.targetToolOptions(
           repository,
@@ -860,7 +1065,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     const cleanup = await evidenceStore.cleanupUploaded();
     if (cleanup.deleted.length > 0) {
       await this.appendExecutionNotes(workspace, [
-        `特殊场景审核不保留执行 evidence；已删除 ${cleanup.deleted.length} 个已上传 OSS 对象。`,
+        `特殊场景审核不保留执行 evidence；已删除 ${cleanup.deleted.length} 个已保存证据对象。`,
       ]);
     }
     for (const failure of cleanup.failures) {
@@ -916,6 +1121,8 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     );
     state.blockingReasons = [...context.blockingReasons];
     state.updatedAt = this.now().toISOString();
+    this.assertNotStopped();
+    state.completionCommitted = true;
     await workspace.finalize({ specialScenarioReview: true });
     state.result = report.result;
     state.status = 'completed';
@@ -994,8 +1201,10 @@ class DefaultRunOrchestrator implements RunOrchestrator {
             await evidenceStore.captureObservation(context.targetCommit, {
               source: 'scenario-progress',
               event: tool.name,
-              at: this.now().toISOString(),
-              ...operationContext(),
+              ...((result.details as Record<string, unknown>).progressEvent as Record<
+                string,
+                unknown
+              >),
             });
           } catch {
             this.addBlockingReason(context, '场景进度证据保存失败');
@@ -1066,7 +1275,10 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         return { ...result, evidenceId };
       }),
       createRunnerEnvironmentTool(
-        this.options.configuration.getRepository(),
+        {
+          ...this.options.configuration.getRepository(),
+          baseUrl: context.runtimeBaseUrl ?? '',
+        },
         this.options.secretStore,
       ),
       ...createTestDataTools(
@@ -1080,10 +1292,12 @@ class DefaultRunOrchestrator implements RunOrchestrator {
             ...observation,
           });
         },
+        context.capabilities?.accountStorage,
       ),
-      ...(evidenceStore && this.options.configuration.getRepository().baseUrl
+      ...(evidenceStore && context.runtimeBaseUrl
         ? createControlledHttpTools({
-            baseUrl: this.options.configuration.getRepository().baseUrl,
+            signal: state.stopController?.signal,
+            baseUrl: context.runtimeBaseUrl,
             cleanupUrl: this.options.testDataCleanupUrl,
             runId: context.runId,
             getTestPassword: () => this.options.secretStore?.get('testPassword'),
@@ -1110,8 +1324,10 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       createArtifactWriterTool(
         'write_execution',
         '写入执行记录',
-        '写入本次 Run 的完整 execution.md，记录命令、观察、失败和清理情况。',
+        '交付完整 execution.md 前逐项核对原计划必要验证与实际证据；有能力的遗漏须在本 Session 补做，缺资源保留 blocked 和已确认失败。记录观察、证据、偏差与未完成项。',
         (content) => {
+          const progressError = progress?.completionError();
+          if (progressError) throw new RunOrchestratorError('RUN_ARTIFACT_INVALID', progressError);
           // Never persist raw output when the Secret Store is unavailable.
           let clean: string;
           try {
@@ -1131,11 +1347,23 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     ];
     const browserExtension =
       context.browserRequired && this.options.browser?.isEnabled()
-        ? this.options.browser.extension(workspace.evidenceDirectory)
+        ? this.options.browser.extension(
+            workspace.evidenceDirectory,
+            context.runtimeBaseUrl,
+            this.options.browserAllowedOrigins,
+          )
         : undefined;
     if (browserExtension) evidenceStore?.allowBrowserRecords?.();
     const commandSession = this.options.commandSessionFactory
       ? await this.options.commandSessionFactory({
+          signal: state.stopController?.signal,
+          onExitUnconfirmed: () =>
+            this.setPhase(
+              state,
+              state.phase,
+              '准备中的执行资源尚未确认退出；继续保留名额并核对',
+              'warning',
+            ),
           repository,
           runId: context.runId,
           targetCommit: context.targetCommit,
@@ -1146,7 +1374,16 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         })
       : undefined;
     commandRunner = commandSession ?? this.commandRunner;
+    let forceClose: ReturnType<typeof setTimeout> | undefined;
+    const forceStop = () => {
+      if (commandSession)
+        forceClose = setTimeout(() => {
+          void commandSession.close().catch(() => undefined);
+        }, 30_000);
+    };
+    state.stopController?.signal.addEventListener('abort', forceStop, { once: true });
     try {
+      this.assertNotStopped();
       await this.invoke(
         workspace,
         'runner-execution',
@@ -1184,10 +1421,14 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       }
       await assertArtifact(workspace, 'execution.md');
     } finally {
+      state.stopController?.signal.removeEventListener('abort', forceStop);
+      if (forceClose) clearTimeout(forceClose);
       if (commandSession) {
         try {
-          await commandSession.close();
+          if (state.stopRequestedAt) await this.closeStoppedResource(() => commandSession.close());
+          else await commandSession.close();
         } catch {
+          if (state.stopRequestedAt) await this.closeStoppedResource(() => commandSession.close());
           this.addBlockingReason(context, '项目执行容器清理失败');
         }
       }
@@ -1280,7 +1521,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     if (!browser?.isEnabled()) {
       this.addBlockingReason(context, '计划包含 UI 场景，但 Playwright MCP 未启用');
     }
-    const baseUrl = this.options.configuration.getRepository().baseUrl.trim();
+    const baseUrl = context.runtimeBaseUrl?.trim() ?? '';
     if (baseUrl === '') {
       this.addBlockingReason(context, '计划包含 UI 场景，但测试环境基础 URL 未配置');
     } else if (!isValidTestEnvironmentUrl(baseUrl)) {
@@ -1289,6 +1530,9 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     if (browser?.isEnabled()) {
       try {
         const connectivity = await browser.checkConnectivity();
+        if (context.capabilities)
+          context.capabilities.browser.verification =
+            connectivity.status === 'ok' ? 'available' : 'unavailable';
         if (connectivity.status !== 'ok') {
           this.addBlockingReason(
             context,
@@ -1296,6 +1540,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
           );
         }
       } catch {
+        if (context.capabilities) context.capabilities.browser.verification = 'unavailable';
         this.addBlockingReason(context, 'Playwright MCP 连通性检查失败');
       }
     }
@@ -1323,19 +1568,20 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     if (files.length > 0 || (evidenceStore?.commandEvidenceIds().length ?? 0) > 0) {
       if (!evidenceStore) {
         uploadFailed = true;
-        this.addBlockingReason(context, 'Run 产生了证据文件，但 OSS Adapter 不可用');
-        notes.push('Run 产生了证据文件，但 OSS Adapter 不可用，已保留本地 evidence。');
+        this.addBlockingReason(context, 'Run 产生了证据文件，但证据存储不可用');
+        notes.push('Run 产生了证据文件，但证据存储不可用，已保留本地 evidence。');
       } else {
         try {
           const result = await evidenceStore.uploadAll();
           const references = result.references;
           context.evidence = references;
           state.evidence = references;
+          this.checkpoint(state);
           uploaded = references.length > 0;
           notes.push(
             ...result.receipts.map(
               (receipt) =>
-                `evidence 上传收据：${receipt.filename} · attempt ${receipt.attempt}/${receipt.maxAttempts} · ${receipt.status}${receipt.failureKind ? ` · ${receipt.failureKind}` : ''}${receipt.retryScheduled ? ' · 将重试' : ''}`,
+                `evidence 存证收据：${receipt.filename} · attempt ${receipt.attempt}/${receipt.maxAttempts} · ${receipt.status}${receipt.failureKind ? ` · ${receipt.failureKind}` : ''}${receipt.retryScheduled ? ' · 将重试' : ''}`,
             ),
           );
           if (result.failures.length > 0) {
@@ -1345,7 +1591,11 @@ class DefaultRunOrchestrator implements RunOrchestrator {
               notes.push(`证据上传失败：${failure.filename}（${failure.message}）`);
             }
           } else {
-            notes.push(`已上传 ${references.length} 个 evidence 文件。`);
+            notes.push(
+              this.options.oss?.storageKind === 'local'
+                ? `已在本机固化 ${references.length} 个 evidence 文件；按本机保留期管理。`
+                : `已上传 ${references.length} 个 evidence 文件。`,
+            );
             notes.push(
               ...references.map((reference) => `evidence ${reference.filename}: ${reference.url}`),
             );
@@ -1444,25 +1694,6 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       );
     }
     return `${message}\n\n${detail}`;
-  }
-
-  private async cleanupRetainedEvidence(
-    workspace: RunWorkspace,
-    context: RunContext,
-    evidenceStore: RunEvidenceStore | undefined,
-  ): Promise<void> {
-    if (!evidenceStore || this.options.configuration.getHarness().local.retentionDays !== 0) {
-      return;
-    }
-    try {
-      await evidenceStore.cleanupLocal();
-      await this.appendExecutionNotes(workspace, ['已按 retentionDays=0 清理本地 evidence。']);
-    } catch (error) {
-      this.addBlockingReason(context, `本地 evidence 清理失败：${safeMessage(error)}`);
-      await this.appendExecutionNotes(workspace, [
-        `本地 evidence 清理失败，保留本地文件：${safeMessage(error)}`,
-      ]);
-    }
   }
 
   private async appendExecutionNotes(
@@ -1691,7 +1922,15 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     let session: AgentSession | undefined;
     let stage = 'role-instructions';
     let disposeFailure: unknown;
+    const sessionRecord: import('../../shared/types.js').SessionUsageRecord = {
+      sessionId: randomUUID(),
+      kind: sessionKind,
+      startedAt: this.now().toISOString(),
+      finishedAt: null,
+      usage: null,
+    };
     try {
+      this.assertNotStopped();
       const instructions = await this.roleInstructions.load(sessionKind, initialization);
       const systemPrompt = buildSystemPrompt(sessionKind, instructions.content, outputContract);
       stage = 'session-input';
@@ -1706,10 +1945,23 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         instructions.versions,
         extensionFactories,
       );
+      input.signal = this.activeRun?.stopController?.signal;
+      // The argument controls role-resource loading (Runner/Reviewer pass false),
+      // while the Run flag governs the thinking policy for every initialization role.
+      if (this.activeRun?.initialization || initialization) input.thinkingPolicy = 'highest';
+      input.onThinkingResolved = (thinking) => {
+        sessionRecord.thinking = thinking;
+      };
       stage = 'session-create';
       session = await this.sessions.create(input);
+      if (this.activeRun?.telemetry) {
+        this.activeRun.telemetry.sessions.push(sessionRecord);
+        this.checkpoint(this.activeRun);
+      }
+
       stage = 'session-prompt';
       await session.prompt(input.userMessage);
+      this.assertNotStopped();
       if (validateOutput) {
         stage = 'output-validation';
         // Keep correction in the same isolated Session; never launch extra roles or loop unboundedly.
@@ -1723,6 +1975,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
             await session.prompt(
               `规划工件联合校验失败：${safeMessage(error)}\n请在当前 Session 修正完整 plan.md/场景 patch 后结束。execution_scenarios 只能引用应用后实际存在的 approved 场景；draft/deprecated 不可执行。不要通过删去必需覆盖来掩盖问题，也不要重复发送未修正工件。`,
             );
+            this.assertNotStopped();
             stage = 'output-validation';
           }
         }
@@ -1745,10 +1998,11 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       );
       throw error;
     } finally {
+      sessionRecord.finishedAt = this.now().toISOString();
       if (session) {
         try {
           const usage = session.usage?.();
-          if (usage) await workspace.recordAgentUsage(sessionKind, usage);
+          sessionRecord.usage = usage ?? null;
         } catch (error) {
           this.options.logger?.warn(
             { sessionKind, errorName: error instanceof Error ? error.name : 'UnknownError' },
@@ -1756,8 +2010,30 @@ class DefaultRunOrchestrator implements RunOrchestrator {
           );
         }
         try {
-          await session.dispose();
+          if (session)
+            await workspace.recordAgentUsage(sessionKind, sessionRecord.usage, {
+              ...sessionRecord,
+              finishedAt: sessionRecord.finishedAt!,
+            });
+        } catch {
+          this.options.logger?.warn(
+            { sessionKind },
+            'agent session accounting could not be persisted',
+          );
+        }
+        if (this.activeRun) this.checkpoint(this.activeRun);
+        try {
+          if (this.activeRun?.stopRequestedAt)
+            await this.closeStoppedResource(async () => {
+              await session!.dispose();
+            });
+          else await session.dispose();
         } catch (error) {
+          if (this.activeRun?.stopRequestedAt) {
+            await this.closeStoppedResource(async () => {
+              await session!.dispose();
+            });
+          }
           this.options.logger?.error(
             {
               sessionKind,
@@ -1784,6 +2060,25 @@ class DefaultRunOrchestrator implements RunOrchestrator {
       this.sourceReadStores.set(context, store);
     }
     return store;
+  }
+
+  private environmentRecommendationTools(context: RunContext): ToolDefinition[] {
+    const config = this.options.environmentRecommendation;
+    if (!config) return [];
+    return [
+      {
+        name: 'recommend_environment_update',
+        label: '建议更新启动配置',
+        description: `正常分析发现启动脚本、依赖或服务结构变化时，记录具体原因，供用户在配置页决定是否更新。只提醒，不修改配置或调用生成模型。当前配置来源：${config.sourceCommit}；摘要：${config.summary}`,
+        parameters: Type.Object({ reason: Type.String({ minLength: 1, maxLength: 1000 }) }),
+        execute: async (_id, params) => {
+          const reason = this.sanitizeSource((params as { reason: string }).reason.trim());
+          if (!reason) throw new Error('需要具体的配置更新原因');
+          config.record({ runId: context.runId, targetCommit: context.targetCommit, reason });
+          return createTextResult('已记录提醒，启动配置保持不变，等待用户点击更新。');
+        },
+      },
+    ];
   }
 
   private sanitizeSource(text: string): string {
@@ -2096,6 +2391,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
         blockingReasons: state.blockingReasons,
         scenarioProgress: state.scenarioProgress,
         activities: state.activities,
+        telemetry: state.telemetry,
         specialRun: options.specialRun,
         scenarioMode: options.scenarioMode,
         initialization: options.initialization,
@@ -2132,6 +2428,7 @@ class DefaultRunOrchestrator implements RunOrchestrator {
 
   private markExecutionFailure(state: RunState, error: unknown): void {
     if (state.status === 'completed' || state.status === 'interrupted') return;
+    if (state.stopRequestedAt && !state.completionCommitted) return;
     const failedAtPhase = state.phase;
     state.status = 'failed';
     this.setPhase(state, 'failed', 'Run 执行失败，未形成可信最终结论', 'warning');
@@ -2162,13 +2459,28 @@ class DefaultRunOrchestrator implements RunOrchestrator {
     kind: 'phase' | 'info' | 'warning' = 'phase',
     code?: RunActivity['code'],
   ): void {
-    state.phase = phase;
     const at = this.now().toISOString();
+    if (state.telemetry && state.phase !== phase) {
+      const previous = state.telemetry.stages.at(-1);
+      if (previous && previous.finishedAt === null) previous.finishedAt = at;
+      if (!['completed', 'failed', 'interrupted'].includes(phase))
+        state.telemetry.stages.push({ phase, startedAt: at, finishedAt: null });
+    }
+    state.phase = phase;
     state.updatedAt = at;
     state.activities = [
       ...(state.activities ?? []),
       { at, message, kind, ...(code ? { code } : {}) },
     ].slice(-20);
+    this.checkpoint(state);
+  }
+
+  private checkpoint(state: RunState): void {
+    try {
+      this.options.recoveryStore?.checkpoint?.(toSummary(state));
+    } catch {
+      this.options.logger?.warn({ runId: state.runId }, 'Run recovery checkpoint unavailable');
+    }
   }
 
   private async readStateDetail(state: RunState): Promise<RunDetail> {
@@ -2303,7 +2615,7 @@ ${summary}
 ## Harness 收尾
 
 - 测试数据：${closure.testDataMessage}
-- 执行 evidence：已删除 ${closure.evidenceDeleted} 个已上传 OSS 对象；删除失败 ${closure.evidenceDeleteFailures} 个。
+- 执行 evidence：已删除 ${closure.evidenceDeleted} 个已保存证据对象；删除失败 ${closure.evidenceDeleteFailures} 个。
 - 特殊归档仅保留 scenario-changes.patch 和 report.md。
 
 ## 阻塞原因
@@ -2504,6 +2816,7 @@ function toSummary(state: RunSnapshot): RunSummary {
     errorMessage: state.errorMessage,
     artifactNames: [...state.artifactNames],
   };
+  if (state.telemetry) summary.telemetry = structuredClone(state.telemetry);
   if (state.evidence && state.evidence.length > 0) {
     summary.evidence = state.evidence.map((reference) => ({ ...reference }));
   }
@@ -2518,6 +2831,8 @@ function toSummary(state: RunSnapshot): RunSummary {
     summary.activities = state.activities.map((activity) => ({ ...activity }));
   if (state.blockingReasons !== undefined) summary.blockingReasons = [...state.blockingReasons];
   if (state.updatedAt !== undefined) summary.updatedAt = state.updatedAt;
+  if (state.stopRequestedAt !== undefined) summary.stopRequestedAt = state.stopRequestedAt;
+  if (state.stopReason !== undefined) summary.stopReason = state.stopReason;
   return summary;
 }
 
@@ -2538,6 +2853,8 @@ function normalizeFinalReportFrontmatter(content: string): string {
 }
 
 function safeMessage(error: unknown): string {
+  if (error instanceof ProviderError && error.code === 'THINKING_UNSUPPORTED')
+    return '当前角色模型不支持所需思考等级；初始化要求最高可用思考等级，请检查 Main/Runner/Reviewer 模型能力后重试';
   if (error instanceof AgentSessionTerminationError) {
     return new AgentSessionTerminationError(error.reason).message;
   }
@@ -2570,10 +2887,10 @@ function safeMessage(error: unknown): string {
 }
 
 const SESSION_IDENTITIES: Record<AgentSessionKind, string> = {
-  'main-planning': '你是 LuoWang 的 Main · 规划。你负责理解变化、维护或选择长期场景并形成计划。',
-  'runner-execution': '你是 LuoWang 的 Runner。你负责在固定 target 上执行计划并收集证据。',
-  'reviewer-audit': '你是 LuoWang 的 Reviewer。你负责在独立上下文中审核本次执行和证据。',
-  'main-finalization': '你是 LuoWang 的 Main · 最终汇总。你负责根据落盘工件和审核形成最终报告。',
+  'main-planning': '你是 Catchnet 的 Main · 规划。你负责理解变化、维护或选择长期场景并形成计划。',
+  'runner-execution': '你是 Catchnet 的 Runner。你负责在固定 target 上执行计划并收集证据。',
+  'reviewer-audit': '你是 Catchnet 的 Reviewer。你负责在独立上下文中审核本次执行和证据。',
+  'main-finalization': '你是 Catchnet 的 Main · 最终汇总。你负责根据落盘工件和审核形成最终报告。',
 };
 
 function buildSystemPrompt(
@@ -2667,6 +2984,7 @@ function reviewerOutputContract(): string {
 
 function finalizationPromptContext(context: RunContext): Record<string, unknown> {
   return {
+    ...preparationContext(context),
     runId: context.runId,
     request: context.request,
     trigger: context.trigger,
@@ -2708,8 +3026,17 @@ scenario_results 必须是 YAML 数组，每项只能有 id 和 result。confirm
 证据只写在正文并引用稳定 URL。不得复述任何测试账号字段、Secret、隐藏推理、短期签名 URL 或绝对路径。结束前通过 write_report 写完整 report.md。`;
 }
 
+function preparationContext(context: RunContext) {
+  return {
+    testPreparation: context.testPreparation ?? null,
+    preparationResults: context.preparationResults ?? [],
+  };
+}
+
 function mainPlanningContext(context: RunContext) {
   return {
+    ...preparationContext(context),
+    capabilities: context.capabilities ?? null,
     runId: context.runId,
     request: context.request,
     trigger: context.trigger,
@@ -2727,6 +3054,8 @@ function mainPlanningContext(context: RunContext) {
 
 function runnerContext(context: RunContext) {
   return {
+    ...preparationContext(context),
+    capabilities: context.capabilities ?? null,
     runId: context.runId,
     request: context.request,
     trigger: context.trigger,
@@ -2743,6 +3072,8 @@ function runnerContext(context: RunContext) {
 
 function reviewerContext(context: RunContext) {
   return {
+    ...preparationContext(context),
+    capabilities: context.capabilities ?? null,
     runId: context.runId,
     trigger: context.trigger,
     targetCommit: context.targetCommit,

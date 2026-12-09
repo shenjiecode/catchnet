@@ -1,4 +1,4 @@
-<!-- luowang-role-id: main-planning; format-version: 1 -->
+<!-- catchnet-role-id: main-planning; format-version: 1 -->
 
 # Main · 规划
 
@@ -25,6 +25,8 @@
 场景索引用于检索，选择和维护以固定 target 正文为准。核对索引 commit；陈旧、为空或不可用时，通过 `list_target_files` 和 `read_target_file` 查阅真实场景。
 
 ### 找全相关场景，写清怎么检查
+
+先读取 Run 上下文的 capabilities。它区分本次受控探测、仅已配置和尚未检查；检查时间和配置版本限定了结论的范围。accountStorage 为 unavailable 时，计划保留密码存储等原期望并明确缺少的运行时观察，不再安排重复探测同一不可用路径，也不能从 cleanup 已配置推断存储观察可用。available 只说明入口契约已检查，不是账号散列正确的证据，仍须在创建并登记账号后实际读取。environment 可访问不表示业务、账号或依赖正常；浏览器直到声明 requiresBrowser 后才由 Harness 检查。独立可验证场景继续，不能因为一项资源缺失而把整批都判作不可执行。
 
 围绕使用者要完成的业务流程，检查正常使用、常见异常和重要边界是否已有场景；按实际需求关注权限、数据和状态等影响，不机械穷举组合。日常只分析本次影响范围，初始化再检查项目整体。计划简述变化依据、相关场景、关键检查及遗漏，不另建逐项证明表。
 
@@ -90,11 +92,17 @@ tags:
 
 ### 计划与 patch 交接
 
+规划前核对 testPreparation 中用户已确认的范围、项目 Mock/开发模式、外联限制、数据与角色策略，以及本次 preparationResults；计划须将这些边界和具体可验证条件交给执行与审核，不能让后续角色重新猜测。未明确获准的真实支付、短信、邮件等外联不得执行。不能只用一个普通账号宣称多角色协作已具备前置条件。
+
+已知问题采用语义判断而非按 Issue 状态自动过滤场景：结合当前固定变更、场景、失败位置/表现及受限历史查询核对关联，不以标题相似或 Issue 仍打开认定同一问题。相关代码/需求/依赖变化、Issue 已关闭、用户明确重测以及项目必须覆盖的场景，应重新验证。确实与本次变化无关且已有未解决 Issue 的场景可降低重复执行频率，在计划正文记录场景 ID、Issue、未执行原因和重新验证条件；不删除/deprecated 场景，不将其放入 execution_scenarios 后再跳过，不计通过。历史查询不可用或关联不确定时不据此豁免必要验证，保留覆盖缺口。
+
 `plan.md` 包含请求、base/target/included commits、影响判断、证据优先级、维护理由、预期证据和覆盖缺口。为选中场景保留角色、前置、关键步骤、期望及依据的必要摘要，因为 Reviewer 没有通用仓库读取权限。摘要不能按工具可用性删弱既有期望；说明每项必要验证准备用什么实际观察判断，无法验证时保留原期望、缺口及其对场景结论的影响，不把“本轮可观察范围”当作未经授权的范围缩减。
 
 正式计划使用共同协议规定的唯一 `## execution_scenarios`；只列应用 patch 后实际存在的 approved 场景。确有依据零场景时不列 ID，给出具体理由，由 Reviewer 独立核对，不依赖特定措辞。draft/deprecated 留在分析中，不进入执行清单。write_plan 必须显式提供 requiresBrowser，根据本次实际选择的验证操作判断；历史描述、排除范围或未覆盖的浏览器能力不代表需要执行。声明不证明 MCP 可用，实际能力仍由 Harness 检查。
 
 当前受控 Cookie 读取/恢复、浏览器请求记录和 request-headers 读取由 Playwright MCP 提供，只有声明 requiresBrowser=true 后 Runner 才会获得该 MCP。Runner 另有受控 `request_test_http`：仅访问项目配置的非生产应用同源路径，可用隔离 clientId 发 GET/POST/DELETE 并保留该 HTTP 客户端的 Cookie；`probe_run_cleanup` 只针对项目配置的清理端点和当前 Run。计划可用这两个工具检查服务端 API、状态和清理行为，但它们不是浏览器，不能证明页面显示或浏览器 Cookie 属性；也不能读取其他 Run。不要依靠 curl、内联解释器绕过命令边界。期望明确要求页面显示、刷新或回到登录状态时，计划必须保留对应浏览器观察，无法执行时留下未验证项，不将其改写成等价 API 断言。
+
+对退出、删除账号等撤销会话的期望，计划必须在破坏会话前安排保存原 Cookie，操作后用原会话实际请求受保护接口并核对拒绝。HTTP 路径可先调用 save_test_http_session，再以同一 clientId 和 sessionSnapshotId 调用 request_test_http 的 GET；浏览器原会话则用 MCP 保存/恢复和请求详情。新建无 Cookie 客户端得到拒绝、页面跳转或新登录都不能代替旧会话重放。
 
 先写完整计划，需要维护时再写完整标准 git unified patch：无代码围栏，最后一行有换行，不猜测 blob hash。每次 writer 替换整个 patch，修订时保留所有仍需交付的变更。结束前核对计划、patch 与工作场景；Harness 联合校验错误在同一 Session 按定位修正，业务上的必需验证仍须保留。
 

@@ -42,6 +42,99 @@ afterEach(async () => {
 });
 
 describe('Phase 3 agent run', () => {
+  it('retains occupancy when stop races a failing normal container close, then confirms teardown before interrupting', async () => {
+    const fixture = await createGitFixture();
+    const closing = Promise.withResolvers<void>();
+    const failClose = Promise.withResolvers<void>();
+    const retrying = Promise.withResolvers<void>();
+    const confirmExit = Promise.withResolvers<void>();
+    let closes = 0;
+    const context = await createRunContext(
+      fixture,
+      ['passed'],
+      undefined,
+      undefined,
+      '',
+      '\n',
+      false,
+      false,
+      {
+        commandSessionFactory: async () => ({
+          run: async () => ({ stdout: 'ok', stderr: '', exitCode: 0, environmentKeys: [] }),
+          async close() {
+            closes++;
+            if (closes === 1) {
+              closing.resolve();
+              await failClose.promise;
+              throw new Error('exit unknown');
+            }
+            retrying.resolve();
+            await confirmExit.promise;
+          },
+        }),
+      },
+    );
+    const run = await context.orchestrator.start({
+      request: 'stop during resource close',
+      trigger: 'manual',
+    });
+    await closing.promise;
+    context.orchestrator.requestStop(run.runId);
+    failClose.resolve();
+    await retrying.promise;
+    assert.equal((await context.orchestrator.current())?.runId, run.runId);
+    assert.equal((await context.orchestrator.current())?.status, 'running');
+    assert.deepEqual(context.sessions.created, ['main-a', 'runner']);
+    confirmExit.resolve();
+    const result = await context.orchestrator.wait(run.runId);
+    assert.equal(result?.status, 'interrupted');
+    assert.equal(result?.result, null);
+    assert.equal(closes, 2);
+  });
+
+  it.each(['main-a', 'runner', 'reviewer', 'main-b'] as const)(
+    'stops %s without starting later roles or fabricating a result',
+    async (role) => {
+      const fixture = await createGitFixture();
+      const entered = Promise.withResolvers<void>();
+      const context = await createRunContext(
+        fixture,
+        ['passed'],
+        undefined,
+        undefined,
+        '',
+        '\n',
+        false,
+        false,
+        {
+          async sessionGate(input) {
+            if (input.role !== role) return;
+            entered.resolve();
+            await new Promise<void>((_resolve, reject) => {
+              input.signal!.addEventListener('abort', () => reject(new Error('stopped')), {
+                once: true,
+              });
+            });
+          },
+        },
+      );
+      const run = await context.orchestrator.start({
+        request: 'stop the selected role',
+        trigger: 'manual',
+      });
+      await entered.promise;
+      assert.equal(context.orchestrator.requestStop(run.runId), true);
+      const result = await context.orchestrator.wait(run.runId);
+      assert.equal(result?.status, 'interrupted');
+      assert.equal(result?.result, null);
+      assert.equal(result?.stopReason, 'user_requested');
+      assert.equal(context.sessions.created.at(-1), role);
+      assert.equal(context.sessions.created.length, context.sessions.disposed.length);
+      assert.equal(result?.artifacts['report.md'], undefined);
+      assert.equal(await pathExists(join(context.reportDir, 'completed', run.runId)), false);
+      assert.equal(context.orchestrator.requestStop(run.runId), false);
+    },
+  );
   it('uses and closes a Run command Session without executing the local command fallback', async () => {
     const fixture = await createGitFixture();
     let started = 0;
@@ -67,7 +160,7 @@ describe('Phase 3 agent run', () => {
                 stdout: 'PROJECT_CONTAINER_ONLY',
                 stderr: '',
                 exitCode: 0,
-                environmentKeys: ['LUOWANG_RUN_ID', 'LUOWANG_TARGET_COMMIT'],
+                environmentKeys: ['CATCHNET_RUN_ID', 'CATCHNET_TARGET_COMMIT'],
               };
             },
             async close() {
@@ -117,7 +210,7 @@ describe('Phase 3 agent run', () => {
     'does not start a Session if the built-in method is missing (initialization=%s)',
     async (initialization) => {
       const fixture = await createGitFixture();
-      const resources = await mkdtemp(join(tmpdir(), 'luowang-missing-method-'));
+      const resources = await mkdtemp(join(tmpdir(), 'catchnet-missing-method-'));
       cleanup.push(async () => rm(resources, { recursive: true, force: true }));
       await cp('resources/agent-roles', resources, { recursive: true });
       await rm(join(resources, 'code-understanding.md'));
@@ -431,10 +524,35 @@ describe('Phase 3 agent run', () => {
     assert.deepEqual(
       context.sessions.inputs.map((input) => input.roleInstructionVersions.map((item) => item.id)),
       [
-        ['common', 'main-planning', 'code-understanding'],
-        ['common', 'runner-execution'],
-        ['common', 'reviewer-audit'],
-        ['common', 'main-finalization'],
+        [
+          'common',
+          'main-planning',
+          'code-understanding',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
+        [
+          'common',
+          'runner-execution',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
+        [
+          'common',
+          'reviewer-audit',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
+        [
+          'common',
+          'main-finalization',
+          'plain-conversation',
+          'document-writing',
+          'visual-explanation',
+        ],
       ],
     );
     assert.deepEqual(
@@ -447,11 +565,11 @@ describe('Phase 3 agent run', () => {
     );
     assert.deepEqual(
       context.sessions.inputs.map((input) => input.config.thinking),
-      ['low', 'off', 'low', 'off'],
+      ['off', 'off', 'off', 'off'],
     );
     for (const input of context.sessions.inputs) {
-      assert.match(input.systemPrompt, /luowang-role-id: common/);
-      assert.doesNotMatch(input.userMessage, /luowang-role-id:/);
+      assert.match(input.systemPrompt, /catchnet-role-id: common/);
+      assert.doesNotMatch(input.userMessage, /catchnet-role-id:/);
       assert.doesNotMatch(input.systemPrompt, new RegExp(fixture.initialHead));
       assert.match(input.userMessage, new RegExp(fixture.initialHead));
       assert.equal(
@@ -464,16 +582,19 @@ describe('Phase 3 agent run', () => {
         assert.equal(version.formatVersion, '1');
       }
     }
-    assert.match(context.sessions.inputs[0]?.systemPrompt ?? '', /luowang-role-id: main-planning/);
+    assert.match(context.sessions.inputs[0]?.systemPrompt ?? '', /catchnet-role-id: main-planning/);
     assert.doesNotMatch(context.sessions.inputs[0]?.systemPrompt ?? '', /runner-execution/);
     assert.match(
       context.sessions.inputs[1]?.systemPrompt ?? '',
-      /luowang-role-id: runner-execution/,
+      /catchnet-role-id: runner-execution/,
     );
-    assert.match(context.sessions.inputs[2]?.systemPrompt ?? '', /luowang-role-id: reviewer-audit/);
+    assert.match(
+      context.sessions.inputs[2]?.systemPrompt ?? '',
+      /catchnet-role-id: reviewer-audit/,
+    );
     assert.match(
       context.sessions.inputs[3]?.systemPrompt ?? '',
-      /luowang-role-id: main-finalization/,
+      /catchnet-role-id: main-finalization/,
     );
     const mainToolContext = commandText(
       await invokeTool(context.sessions.inputs[0] as AgentSessionInput, 'get_run_context', {}),
@@ -483,6 +604,13 @@ describe('Phase 3 agent run', () => {
     );
     assert.match(mainToolContext, /historyIssuesAvailable/);
     assert.match(mainToolContext, /indexedReports/);
+    assert.deepEqual(JSON.parse(mainToolContext).capabilities.accountStorage, {
+      status: 'unavailable',
+      checkedAt: JSON.parse(mainToolContext).capabilities.accountStorage.checkedAt,
+      reason: 'not_configured',
+    });
+    assert.equal(JSON.parse(runnerToolContext).capabilities.accountStorage.status, 'unavailable');
+    assert.doesNotMatch(context.sessions.inputs[3]!.userMessage, /capabilities|accountStorage/);
     assert.doesNotMatch(runnerToolContext, /historyIssues|indexedReports|indexedScenarios/);
   });
 
@@ -756,7 +884,7 @@ describe('Phase 3 agent run', () => {
         context.sessions.inputs[index]?.config.model,
         context.sessions.inputs[0]?.config.model,
       );
-      assert.equal(context.sessions.inputs[index]?.config.thinking, index === 5 ? 'off' : 'low');
+      assert.equal(context.sessions.inputs[index]?.config.thinking, 'off');
     }
     for (const index of [1, 3, 4]) {
       assert.equal(
@@ -1079,7 +1207,7 @@ describe('Phase 3 agent run', () => {
   });
 
   it('only exposes an explicit non-sensitive environment to fixture commands', async () => {
-    const scriptDirectory = await mkdtemp(join(tmpdir(), 'luowang-phase3-env-'));
+    const scriptDirectory = await mkdtemp(join(tmpdir(), 'catchnet-phase3-env-'));
     cleanup.push(async () => rm(scriptDirectory, { recursive: true, force: true }));
     await writeFile(
       join(scriptDirectory, 'print-env.js'),
@@ -1091,8 +1219,8 @@ describe('Phase 3 agent run', () => {
       GIT_TOKEN: 'must-not-leak',
       OPENAI_API_KEY: 'must-not-leak',
       OSS_ACCESS_KEY_SECRET: 'must-not-leak',
-      LUOWANG_ADMIN_PASSWORD: 'must-not-leak',
-      LUOWANG_MASTER_KEY: 'must-not-leak',
+      CATCHNET_ADMIN_PASSWORD: 'must-not-leak',
+      CATCHNET_MASTER_KEY: 'must-not-leak',
     });
     const result = await runner.run('node print-env.js', {
       cwd: scriptDirectory,
@@ -1103,10 +1231,10 @@ describe('Phase 3 agent run', () => {
     assert.equal(childEnvironment.GIT_TOKEN, undefined);
     assert.equal(childEnvironment.OPENAI_API_KEY, undefined);
     assert.equal(childEnvironment.OSS_ACCESS_KEY_SECRET, undefined);
-    assert.equal(childEnvironment.LUOWANG_ADMIN_PASSWORD, undefined);
-    assert.equal(childEnvironment.LUOWANG_MASTER_KEY, undefined);
-    assert.equal(childEnvironment.LUOWANG_RUN_ID, '01K00000000000000000000001');
-    assert.ok(result.environmentKeys.includes('LUOWANG_TARGET_COMMIT'));
+    assert.equal(childEnvironment.CATCHNET_ADMIN_PASSWORD, undefined);
+    assert.equal(childEnvironment.CATCHNET_MASTER_KEY, undefined);
+    assert.equal(childEnvironment.CATCHNET_RUN_ID, '01K00000000000000000000001');
+    assert.ok(result.environmentKeys.includes('CATCHNET_TARGET_COMMIT'));
   });
 
   it('rejects executable paths, inline interpreter code, and mutating Git forms', async () => {
@@ -1129,7 +1257,7 @@ describe('Phase 3 agent run', () => {
   });
 
   it('does not allow a role writer to write another role artifact', async () => {
-    const reportDir = await mkdtemp(join(tmpdir(), 'luowang-phase3-workspace-'));
+    const reportDir = await mkdtemp(join(tmpdir(), 'catchnet-phase3-workspace-'));
     cleanup.push(async () => rm(reportDir, { recursive: true, force: true }));
     const workspace = new RunWorkspace('01K00000000000000000000001', reportDir);
     await workspace.create();
@@ -1224,18 +1352,19 @@ async function createRunContext(
     secretStore?: SecretStore;
     roleInstructions?: RoleInstructionLoader;
     commandSessionFactory?: RunCommandSessionFactory;
+    sessionGate?: (input: AgentSessionInput) => Promise<void>;
   } = {},
 ): Promise<TestContext> {
-  const dataDir = await mkdtemp(join(tmpdir(), 'luowang-phase3-data-'));
+  const dataDir = await mkdtemp(join(tmpdir(), 'catchnet-phase3-data-'));
   const reportDir = join(dataDir, 'report');
   cleanup.push(async () => rm(dataDir, { recursive: true, force: true }));
   const config = loadConfig({
     NODE_ENV: 'test',
-    LUOWANG_DATA_DIR: dataDir,
-    LUOWANG_REPO_DIR: fixture.cloneDir,
-    LUOWANG_REPORT_DIR: reportDir,
-    LUOWANG_ADMIN_PASSWORD: 'phase3-test-password!',
-    LUOWANG_MASTER_KEY: 'phase3-test-master-key',
+    CATCHNET_DATA_DIR: dataDir,
+    CATCHNET_REPO_DIR: fixture.cloneDir,
+    CATCHNET_REPORT_DIR: reportDir,
+    CATCHNET_ADMIN_PASSWORD: 'phase3-test-password!',
+    CATCHNET_MASTER_KEY: 'phase3-test-master-key',
   });
   const database = initializeDatabase(config);
   cleanup.push(async () => database.close());
@@ -1279,7 +1408,20 @@ async function createRunContext(
     roleInstructions: options.roleInstructions,
     commandSessionFactory: options.commandSessionFactory,
     reportDir,
-    sessions,
+    sessions: options.sessionGate
+      ? {
+          async create(input) {
+            const session = await sessions.create(input);
+            return {
+              ...session,
+              async prompt(message) {
+                await options.sessionGate!(input);
+                return session.prompt(message);
+              },
+            };
+          },
+        }
+      : sessions,
     provider: {} as ProviderAdapter,
     oss: localEvidenceTransport().oss,
     logger: pino({ level: 'silent' }),
@@ -1677,7 +1819,7 @@ tags:
 }
 
 async function createGitFixture(withScenarios = false): Promise<Fixture> {
-  const rootDir = await mkdtemp(join(tmpdir(), 'luowang-phase3-git-'));
+  const rootDir = await mkdtemp(join(tmpdir(), 'catchnet-phase3-git-'));
   cleanup.push(async () => rm(rootDir, { recursive: true, force: true }));
   const remoteDir = join(rootDir, 'remote.git');
   const sourceDir = join(rootDir, 'source');
@@ -1685,8 +1827,8 @@ async function createGitFixture(withScenarios = false): Promise<Fixture> {
   await mkdir(sourceDir, { recursive: true });
   await git(['init', '--bare', remoteDir], rootDir);
   await git(['init', '--initial-branch=main'], sourceDir);
-  await git(['config', 'user.name', 'LuoWang Phase 3 Test'], sourceDir);
-  await git(['config', 'user.email', 'luowang-phase3@example.test'], sourceDir);
+  await git(['config', 'user.name', 'Catchnet Phase 3 Test'], sourceDir);
+  await git(['config', 'user.email', 'catchnet-phase3@example.test'], sourceDir);
   await writeFile(join(sourceDir, 'README.md'), 'fixture product\n');
   if (withScenarios) {
     const scenarioDirectory = join(sourceDir, 'docs', 'scenario-testing', 'scenarios');

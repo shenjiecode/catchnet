@@ -8,8 +8,9 @@ import { AppLink } from '../app/navigation';
 import { AsyncRegion } from '../components/AsyncRegion';
 import { PageHeading } from '../components/PageHeading';
 import { StatusLabel } from '../components/StatusLabel';
+import { RunTelemetryPanel } from '../components/RunTelemetryPanel';
 
-const workspaceError = (cause: unknown) => toUserMessage(cause, '工作台读取失败');
+const workspaceError = (cause: unknown) => toUserMessage(cause, '总览读取失败');
 
 export function WorkspacePage() {
   const load = useCallback(
@@ -24,7 +25,7 @@ export function WorkspacePage() {
   const value = resource.value;
   return (
     <section className="page-content workspace-page">
-      <PageHeading title="工作台" scope="全局" />
+      <PageHeading title="总览" scope="全局" />
       <AsyncRegion
         loading={resource.loading && !value}
         error={!value ? resource.error : ''}
@@ -64,6 +65,21 @@ function AttentionList({ workspace }: { workspace: WorkspaceResponse }) {
               <div>
                 <strong>{item.title}</strong>
                 <p>{item.detail}</p>
+                {item.diagnostic && (
+                  <p>
+                    来源：
+                    {
+                      {
+                        harness: '系统记录',
+                        reviewer: '复核测试结果',
+                        administrator: '管理员操作',
+                        'historical-unknown': '历史记录，具体分类未知',
+                      }[item.diagnostic.source]
+                    }
+                    {' · '}首次：{item.diagnostic.firstObservedAt ?? '未知'}
+                    {' · '}最近：{item.diagnostic.lastObservedAt ?? '未知'}
+                  </p>
+                )}
               </div>
               <AppLink className="text-link" to={targetRoute(item.target)}>
                 查看
@@ -77,36 +93,51 @@ function AttentionList({ workspace }: { workspace: WorkspaceResponse }) {
 }
 
 function ActiveRun({ workspace }: { workspace: WorkspaceResponse }) {
-  const active = workspace.activeRun;
+  const activeClassName = workspace.activeRuns.length
+    ? 'content-block active-run-block has-active-run'
+    : 'content-block active-run-block';
   return (
-    <section className="content-block active-run-block" aria-labelledby="active-run-title">
+    <section className={activeClassName} aria-labelledby="active-run-title">
       <div className="content-block-heading">
         <h2 id="active-run-title">当前执行</h2>
-        {active && <StatusLabel tone="running">运行中</StatusLabel>}
       </div>
-      {!active ? (
+      {workspace.activeRuns.length === 0 ? (
         <p className="empty-line">当前没有正在执行的测试。</p>
       ) : (
-        <div className="run-focus">
-          <div>
-            <AppLink
-              className="object-link"
-              to={{
-                name: 'project-run',
-                projectId: active.project.projectId,
-                runId: active.runId,
-                tab: 'summary',
-              }}
-            >
-              {active.project.displayName} · {active.runId}
-            </AppLink>
-            <p>{active.stage}</p>
+        workspace.activeRuns.map((active) => (
+          <div className="run-focus" key={active.queueId}>
+            <div>
+              <AppLink
+                className="object-link"
+                to={
+                  active.runId
+                    ? {
+                        name: 'project-run',
+                        projectId: active.project.projectId,
+                        runId: active.runId,
+                        tab: 'summary',
+                      }
+                    : { name: 'project-test', projectId: active.project.projectId }
+                }
+              >
+                {active.project.displayName} · {active.runId ?? '准备目标'}
+              </AppLink>
+              <p>{active.stage}</p>
+              <RunTelemetryPanel
+                compact
+                telemetry={active.telemetry}
+                active={true}
+                stageStartedAt={active.stageStartedAt}
+                lastActivityAt={active.lastActivityAt}
+                fetchedAt={workspace.fetchedAt}
+              />
+            </div>
+            <strong>
+              {active.progress ? `${active.progress.completed}/${active.progress.total}` : '—'}
+            </strong>
+            <small>{formatDate(active.updatedAt)}</small>
           </div>
-          <strong>
-            {active.progress.completed}/{active.progress.total}
-          </strong>
-          <small>{formatDate(active.updatedAt)}</small>
-        </div>
+        ))
       )}
     </section>
   );
@@ -117,7 +148,7 @@ function QueueList({ workspace }: { workspace: WorkspaceResponse }) {
     <section className="content-block" aria-labelledby="queue-title">
       <div className="content-block-heading">
         <h2 id="queue-title">队列</h2>
-        <span>全局 FIFO</span>
+        <span>项目内顺序执行</span>
       </div>
       {workspace.queue.length === 0 ? (
         <p className="empty-line">队列为空。</p>
@@ -125,14 +156,17 @@ function QueueList({ workspace }: { workspace: WorkspaceResponse }) {
         <ol className="queue-list">
           {workspace.queue.map((item) => (
             <li key={item.requestId}>
-              <strong>{item.position}</strong>
+              <strong>项目内 {item.projectPosition}</strong>
               <AppLink
                 className="text-link"
                 to={{ name: 'project-test', projectId: item.project.projectId }}
               >
                 {item.project.displayName}
               </AppLink>
-              <span>{item.request}</span>
+              <span>
+                {item.request}
+                <small>{item.waitingReason}</small>
+              </span>
               <small>{formatDate(item.createdAt)}</small>
             </li>
           ))}

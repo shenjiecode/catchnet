@@ -21,7 +21,7 @@ import {
   type TargetTextReadResult,
   type TargetChangeEvidenceOptions,
 } from './change-evidence.js';
-import { effectiveStageThinking, type ProviderAdapter } from './provider.js';
+import { selectHighestThinking, selectStageThinking, type ProviderAdapter } from './provider.js';
 import type {
   AgentRole,
   AgentSession,
@@ -53,12 +53,20 @@ class PiAgentSessionFactory implements AgentSessionFactory {
   constructor(private readonly provider: ProviderAdapter) {}
 
   async create(input: AgentSessionInput): Promise<AgentSession> {
-    const model = await this.provider.resolveModel(input.role);
-    const runtime = await this.provider.getRuntime();
+    input.signal?.throwIfAborted();
+    const model = await this.provider.resolveModel(input.role, input.config);
+    const thinking =
+      input.thinkingPolicy === 'highest'
+        ? selectHighestThinking(model)
+        : selectStageThinking(model, input.role, input.config.thinking);
+    input.onThinkingResolved?.(thinking);
+    input.signal?.throwIfAborted();
+    const runtime = await this.provider.getRuntime(input.role, input.config);
+    input.signal?.throwIfAborted();
     const settings = SettingsManager.inMemory({
       defaultProvider: model.provider,
       defaultModel: model.id,
-      defaultThinkingLevel: input.config.thinking,
+      defaultThinkingLevel: thinking,
       defaultTools: [],
       extensions: [],
       skills: [],
@@ -76,39 +84,89 @@ class PiAgentSessionFactory implements AgentSessionFactory {
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      extensionFactories: input.extensionFactories ?? [],
+      extensionFactories: [
+        ...(input.extensionFactories ?? []),
+        (api) => {
+          api.on('tool_call', () =>
+            input.signal?.aborted
+              ? { block: true, reason: '管理员已停止测试，拒绝新操作' }
+              : undefined,
+          );
+        },
+      ],
       systemPrompt: input.systemPrompt,
       appendSystemPrompt: [],
     });
     await resourceLoader.reload();
+    input.signal?.throwIfAborted();
     const { session } = await createAgentSession({
       cwd: input.cwd,
       model,
-      thinkingLevel: input.config.thinking,
+      thinkingLevel: thinking,
       modelRuntime: runtime,
       sessionManager: SessionManager.inMemory(input.cwd),
       settingsManager: settings,
       resourceLoader,
       noTools: 'builtin',
-      customTools: input.customTools,
+      customTools: input.customTools.map((tool) => ({
+        ...tool,
+        execute: async (id, parameters, signal, update, context) => {
+          input.signal?.throwIfAborted();
+          const announce = (failed: boolean) => {
+            try {
+              if (!input.signal?.aborted)
+                input.onToolActivity?.({ name: tool.name, label: tool.label, failed });
+            } catch {
+              /* Progress observers cannot change a tool outcome. */
+            }
+          };
+          announce(false);
+          try {
+            return await tool.execute(
+              id,
+              parameters,
+              input.signal ? AbortSignal.any([input.signal, ...(signal ? [signal] : [])]) : signal,
+              update,
+              context,
+            );
+          } catch (error) {
+            announce(true);
+            throw error;
+          }
+        },
+      })),
     });
     // The SDK creates the extension registry but does not bind it automatically.
     // Binding emits session_start, which initializes session-scoped extensions
     // such as the Playwright MCP adapter before the first prompt is handled.
-    await session.bindExtensions({ mode: 'print' });
-    return new ManagedAgentSession(session, model.provider, model.id);
+    const managed = new ManagedAgentSession(session, model.provider, model.id, input.signal);
+    try {
+      input.signal?.throwIfAborted();
+      await session.bindExtensions({ mode: 'print' });
+      input.signal?.throwIfAborted();
+      return managed;
+    } catch (error) {
+      await managed.dispose();
+      throw error;
+    }
   }
 }
 
 class ManagedAgentSession implements AgentSession {
   private disposed = false;
+  private disposal: Promise<void> | undefined;
   readonly sessionId: string;
 
   constructor(
     private readonly session: {
       sessionId: string;
-      readonly messages: ReadonlyArray<{ role: string; stopReason?: string }>;
+      readonly messages: ReadonlyArray<{
+        role: string;
+        stopReason?: string;
+        usage?: { totalTokens: number };
+      }>;
       prompt(message: string): Promise<void>;
+      abort(): Promise<void>;
       getSessionStats(): {
         tokens: AgentSessionUsage['tokens'];
         cost: number;
@@ -120,23 +178,55 @@ class ManagedAgentSession implements AgentSession {
     },
     private readonly provider: string,
     private readonly model: string,
+    private readonly signal?: AbortSignal,
   ) {
     this.sessionId = session.sessionId;
   }
 
-  usage(): AgentSessionUsage {
+  usage(): AgentSessionUsage | undefined {
     const stats = this.session.getSessionStats();
+    if (
+      stats.tokens.total <= 0 ||
+      Object.values(stats.tokens).some((value) => !Number.isFinite(value) || value < 0)
+    )
+      return undefined;
     return {
       provider: this.provider,
       model: this.model,
       tokens: { ...stats.tokens },
       sdkEstimatedCostUsd: Number.isFinite(stats.cost) && stats.cost > 0 ? stats.cost : null,
+      completeness: this.session.messages.some(
+        (message) =>
+          message.role === 'assistant' &&
+          (!message.usage ||
+            message.usage.totalTokens <= 0 ||
+            ['error', 'aborted', 'length'].includes(message.stopReason ?? '')),
+      )
+        ? 'partial'
+        : 'complete',
     };
   }
 
   async prompt(message: string): Promise<void> {
     if (this.disposed) throw new Error('Agent session 已释放');
-    await this.session.prompt(message);
+    this.signal?.throwIfAborted();
+    let force: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      // abort reaches the SDK request/tool signal; dispose alone is not cancellation.
+      void this.session.abort().catch(() => undefined);
+      force = setTimeout(() => {
+        void this.dispose().catch(() => undefined);
+      }, 30_000);
+      force.unref();
+    };
+    this.signal?.addEventListener('abort', stop, { once: true });
+    try {
+      await this.session.prompt(message);
+      this.signal?.throwIfAborted();
+    } finally {
+      this.signal?.removeEventListener('abort', stop);
+      if (force) clearTimeout(force);
+    }
     // Pi may resolve prompt() after a failed response. Inspect its final state
     // after retries; never expose errorMessage or assistant content.
     const last = this.session.messages.at(-1);
@@ -149,15 +239,23 @@ class ManagedAgentSession implements AgentSession {
   }
 
   async dispose(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposal) return this.disposal;
     this.disposed = true;
+    this.disposal = (async () => {
+      try {
+        // AgentSession.dispose() is synchronous and does not await async
+        // extension shutdown handlers. MCP owns a child process whose cwd is the
+        // Run evidence directory, so wait for session_shutdown before cleanup.
+        await this.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      } finally {
+        this.session.dispose();
+      }
+    })();
     try {
-      // AgentSession.dispose() is synchronous and does not await async
-      // extension shutdown handlers. MCP owns a child process whose cwd is the
-      // Run evidence directory, so wait for session_shutdown before cleanup.
-      await this.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
-    } finally {
-      this.session.dispose();
+      await this.disposal;
+    } catch (error) {
+      this.disposal = undefined;
+      throw error;
     }
   }
 }
@@ -392,11 +490,7 @@ export function buildSessionInput(
   return {
     role,
     sessionKind,
-    // Stage policy is product-owned; never mutate persisted three-agent settings.
-    config: {
-      ...config,
-      thinking: effectiveStageThinking(role),
-    },
+    config: { ...config },
     cwd,
     toolNames: [],
     customTools,

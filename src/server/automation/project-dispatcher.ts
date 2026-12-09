@@ -12,17 +12,21 @@ import { createRunId } from '../runs/workspace.js';
 import type { ScopedSecretStore } from '../security/scoped-secret-store.js';
 import { createProjectRunServices } from '../projects/run-services.js';
 import { recoverProjectDockerResources } from '../projects/docker-recovery.js';
+import { reconcileExecutionResourceLedger } from '../projects/execution-resource-recovery.js';
 import type { ProjectTaskRuntime } from '../projects/task-runtime.js';
 import { createProjectTaskRuntime } from '../projects/task-runtime.js';
 import type { ProjectStore } from '../projects/store.js';
 import { awaitsCutoverActivation } from '../projects/cutover-activation.js';
 import { createProjectQueueCoordinator } from './project-queue-coordinator.js';
+import { createProjectRunRecoveryStore } from './recovery.js';
 import {
+  configureProjectQueueConcurrency,
   createProjectTestRequestQueue,
   createTestRequestQueue,
   type TestRequestInput,
   type TestRequestQueue,
   type TestRequestRecord,
+  TestRequestQueueError,
 } from './queue.js';
 
 export interface ProjectDispatchServices {
@@ -32,11 +36,17 @@ export interface ProjectDispatchServices {
 }
 
 export interface ProjectAutomationDispatcher {
+  retryArchive(projectId: string, runId: string): Promise<TestRequestRecord>;
+  stopRequest(projectId: string, queueId: number): Promise<TestRequestRecord>;
+  readonly maxConcurrentProjects: number;
+  setMaxConcurrentProjects?(limit: number): void;
   enqueue(projectId: string, input: TestRequestInput): TestRequestRecord;
   drain(): Promise<void>;
   recover(): Promise<void>;
   retryArchives(at?: Date): Promise<void>;
-  currentRun(): Promise<{ projectId: string; run: RunSummary } | null>;
+  reconcileResources?(): Promise<{ released: number; unknown: number }>;
+  currentRuns(projectId?: string): Promise<Array<{ projectId: string; run: RunSummary }>>;
+  stop(): Promise<void>;
   getActiveRun(projectId: string, runId: string): Promise<RunDetail | null>;
 }
 
@@ -48,10 +58,13 @@ export function createProjectAutomationDispatcher(options: {
   repoRoot: string;
   reportRoot: string;
   storageRoot: string;
+  evidenceOrigin?: string;
   logger?: Logger;
+  maxConcurrentProjects?: number;
   createServices?: (task: ProjectTaskRuntime) => ProjectDispatchServices;
 }): ProjectAutomationDispatcher {
-  const coordinator = createProjectQueueCoordinator(options.database);
+  let maxConcurrentProjects = options.maxConcurrentProjects ?? 2;
+  const coordinator = createProjectQueueCoordinator(options.database, maxConcurrentProjects);
   const createServices =
     options.createServices ??
     ((task: ProjectTaskRuntime) =>
@@ -62,6 +75,7 @@ export function createProjectAutomationDispatcher(options: {
         repoRoot: options.repoRoot,
         reportRoot: options.reportRoot,
         storageRoot: options.storageRoot,
+        evidenceOrigin: options.evidenceOrigin,
         logger: options.logger,
       }));
   const queueFor = (projectId: string) =>
@@ -84,11 +98,62 @@ export function createProjectAutomationDispatcher(options: {
       { errorName: error instanceof Error ? error.name : 'UnknownError' },
       message,
     );
-  let drainPromise: Promise<void> | null = null;
+  let idle: {
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  } | null = null;
+  const work = new Set<Promise<void>>();
+  let pumping = false;
+  let stopping = false;
+  let recovering = false;
   let recoveryPromise: Promise<void> | null = null;
   let retryPromise: Promise<void> | null = null;
-  let activeRun: { projectId: string; runId: string; runs: RunOrchestrator } | null = null;
+  let resourceRecoveryPromise: Promise<{ released: number; unknown: number }> | null = null;
+  const activeRuns = new Map<string, { runId: string; runs: RunOrchestrator }>();
+  const preparingRuns = new Map<number, { runId: string; runs: RunOrchestrator }>();
   const deferredArchives = new Set<number>();
+  const archiveRetries = new Map<number, Promise<TestRequestRecord>>();
+
+  function retryArchive(projectId: string, runId: string): Promise<TestRequestRecord> {
+    const queue = queueFor(projectId);
+    const item = queue.list().find((row) => row.runId === runId);
+    if (!item) throw new TestRequestQueueError('QUEUE_NOT_FOUND', '项目归档请求不存在');
+    const existing = archiveRetries.get(item.queueId);
+    if (existing) return existing;
+    if (
+      stopping ||
+      recovering ||
+      awaitsCutoverActivation(options.database, projectId) ||
+      item.status !== 'completed'
+    )
+      throw new TestRequestQueueError('QUEUE_STATE_INVALID', '本次请求尚不能重试归档');
+    if (item.archiveStatus === 'completed') return Promise.resolve(item);
+    if (item.archiveStatus !== 'failed' && item.archiveStatus !== 'partial')
+      throw new TestRequestQueueError('QUEUE_STATE_INVALID', '没有可重试的归档失败');
+    const operation = Promise.resolve()
+      .then(async () => {
+        try {
+          const result = await servicesFor(item, 'archive-retry').archiver.retry(runId);
+          return queue.recordArchiveRetry(item.queueId, runId, {
+            archiveStatus: result.status,
+            progressed: result.progressed,
+            errorMessage: result.errorMessage,
+          });
+        } catch (error) {
+          return queue.recordArchiveRetry(item.queueId, runId, {
+            archiveStatus: 'failed',
+            progressed: false,
+            errorMessage: safeMessage(error),
+          });
+        }
+      })
+      .finally(() => {
+        archiveRetries.delete(item.queueId);
+      });
+    archiveRetries.set(item.queueId, operation);
+    return operation;
+  }
 
   async function retryArchivesInner(at: Date): Promise<void> {
     for (const item of createTestRequestQueue(options.database).list()) {
@@ -118,25 +183,9 @@ export function createProjectAutomationDispatcher(options: {
         at.getTime() - Date.parse(item.updatedAt) < 60_000
       )
         continue;
-      const queue = queueFor(item.projectId);
       try {
-        const services = servicesFor(item, 'archive-retry');
-        const result = await services.archiver.retry(item.runId);
-        queue.recordArchiveRetry(item.queueId, item.runId, {
-          archiveStatus: result.status,
-          progressed: result.progressed,
-          errorMessage: result.errorMessage,
-        });
+        await retryArchive(item.projectId, item.runId);
       } catch (error) {
-        try {
-          queue.recordArchiveRetry(item.queueId, item.runId, {
-            archiveStatus: 'failed',
-            progressed: false,
-            errorMessage: safeMessage(error),
-          });
-        } catch (recordError) {
-          logError(recordError, 'project archive retry status update failed');
-        }
         options.logger?.warn(
           {
             projectId: item.projectId,
@@ -194,8 +243,16 @@ export function createProjectAutomationDispatcher(options: {
     let services: ProjectDispatchServices | undefined;
     try {
       services = servicesFor(item);
-      const targetCommit = await resolveTarget(item, queue, services.repository);
+      const targetCommit = await resolveTarget(item, queue, services.repository, () => {
+        if (queue.get(item.queueId)?.stopRequestedAt) throw new Error('管理员请求停止准备');
+      });
+      if (queue.get(item.queueId)?.stopRequestedAt) {
+        queue.fail(item.queueId, '管理员已停止准备；目标写入事实已保留', 'interrupted');
+        await cleanupRef(item, services.repository);
+        return null;
+      }
       const runId = queueRunId(item);
+      preparingRuns.set(item.queueId, { runId, runs: services.runs });
       const run = await services.runs.start({
         request: item.request,
         trigger: item.trigger,
@@ -204,10 +261,12 @@ export function createProjectAutomationDispatcher(options: {
         ...(item.initialization ? { initialization: true } : {}),
       });
       if (run.runId !== runId) throw new Error('Run ID 与队列预留 ID 不一致');
-      activeRun = { projectId: item.projectId, runId, runs: services.runs };
+      activeRuns.set(item.projectId, { runId, runs: services.runs });
       queue.markStarted(item.queueId, runId);
+      const stopRequestedAt = queue.get(item.queueId)?.stopRequestedAt;
+      if (stopRequestedAt) services.runs.requestStop(runId, stopRequestedAt);
       const detail = await services.runs.wait(runId);
-      activeRun = null;
+      activeRuns.delete(item.projectId);
       if (detail?.status === 'completed') {
         queue.markWaitingArchive(item.queueId, runId);
         return { archive: archive(item, queue, services, runId) };
@@ -220,35 +279,76 @@ export function createProjectAutomationDispatcher(options: {
       await cleanupRef(item, services.repository);
       return null;
     } catch (error) {
-      if (activeRun?.projectId === item.projectId) activeRun = null;
+      activeRuns.delete(item.projectId);
       try {
-        queue.fail(item.queueId, safeMessage(error));
-        if (services) await cleanupRef(item, services.repository);
+        queue.fail(
+          item.queueId,
+          queue.get(item.queueId)?.stopRequestedAt
+            ? '管理员已停止请求；准备操作未完整完成，请核对已有目标事实'
+            : safeMessage(error),
+          queue.get(item.queueId)?.stopRequestedAt ? 'interrupted' : 'failed',
+        );
+        // On an uncertain preparation/write, preserve the internal ref for inspection.
+        if (services && !queue.get(item.queueId)?.stopRequestedAt)
+          await cleanupRef(item, services.repository);
       } catch (secondary) {
         logError(secondary, 'project queue failure reconciliation failed');
       }
       return null;
+    } finally {
+      preparingRuns.delete(item.queueId);
     }
   }
 
-  async function drainInner(): Promise<void> {
-    const archives = new Set<Promise<void>>();
-    for (;;) {
-      const item = coordinator.claimNext();
-      if (item) {
-        const pendingArchive = await processClaimed(item);
-        if (pendingArchive) {
-          const tracked = pendingArchive.archive.finally(() => archives.delete(tracked));
-          archives.add(tracked);
+  function track(operation: Promise<void>): void {
+    const tracked = operation
+      .catch((error: unknown) => {
+        logError(error, 'project task reconciliation failed');
+      })
+      .finally(() => {
+        work.delete(tracked);
+        pump();
+      });
+    work.add(tracked);
+  }
+
+  function pump(): void {
+    if (pumping || recovering) return;
+    pumping = true;
+    try {
+      if (!stopping) {
+        for (let item = coordinator.claimNext(); item; item = coordinator.claimNext()) {
+          track(
+            processClaimed(item).then(async (pending) => {
+              // waiting_archive no longer consumes a slot, even if publishing is slow.
+              pump();
+              await pending?.archive;
+            }),
+          );
         }
-        continue;
       }
-      if (archives.size === 0) return;
-      await Promise.race(archives);
+      if (work.size === 0) {
+        const completed = idle;
+        idle = null;
+        completed?.resolve();
+      }
+    } catch (error) {
+      const failed = idle;
+      idle = null;
+      failed?.reject(error);
+      logError(error, 'project queue dispatch failed');
+    } finally {
+      pumping = false;
     }
   }
 
   async function recoverInner(): Promise<void> {
+    const ledgerRecovery = await reconcileExecutionResourceLedger(
+      options.database,
+      options.secrets,
+      { includeRunning: true },
+    );
+    options.logger?.info(ledgerRecovery, 'execution resource ledger reconciled');
     if (!options.createServices) {
       const recovered = await recoverProjectDockerResources(options.database);
       options.logger?.info(recovered, 'project Docker resources recovered');
@@ -289,58 +389,156 @@ export function createProjectAutomationDispatcher(options: {
           queue.markWaitingArchive(item.queueId, runId);
           archives.push(archive(item, queue, services, runId));
         } else {
+          if (item.stopRequestedAt) {
+            const recovery = createProjectRunRecoveryStore(options.database, item.projectId);
+            const saved = recovery.get(runId);
+            const checkpoint = recovery.readCheckpoint?.(runId);
+            recovery.record(
+              {
+                ...checkpoint,
+                ...detail,
+                ...saved,
+                runId,
+                status: 'interrupted',
+                phase: 'interrupted',
+                result: null,
+                trigger: item.trigger,
+                request: item.request,
+                baseCommit: saved?.baseCommit ?? detail?.baseCommit ?? null,
+                targetCommit:
+                  item.resolvedTargetCommit ?? saved?.targetCommit ?? detail?.targetCommit ?? null,
+                includedCommits: saved?.includedCommits ?? detail?.includedCommits ?? [],
+                startedAt:
+                  saved?.startedAt ??
+                  detail?.startedAt ??
+                  checkpoint?.startedAt ??
+                  item.claimedAt ??
+                  item.createdAt,
+                finishedAt: saved?.finishedAt ?? new Date().toISOString(),
+                artifactNames: saved?.artifactNames ?? detail?.artifactNames ?? [],
+                stopRequestedAt: item.stopRequestedAt,
+                stopReason: 'user_requested',
+                errorMessage:
+                  saved?.errorMessage ??
+                  '管理员请求停止后进程重启；执行资源已协调，断电期间业务清理状态未知',
+              },
+              {
+                runningDirectory: saved?.runningDirectory,
+                interruptedAt: saved?.finishedAt ?? undefined,
+              },
+            );
+          }
           queue.fail(
             item.queueId,
-            detail?.errorMessage ?? '进程重启时 Run 尚未完成',
+            item.stopRequestedAt
+              ? '管理员请求停止后进程重启；业务清理状态未知'
+              : (detail?.errorMessage ?? '进程重启时 Run 尚未完成'),
             'interrupted',
           );
-          await cleanupRef(item, services.repository);
+          if (!item.stopRequestedAt) await cleanupRef(item, services.repository);
         }
       } catch (error) {
         queue.fail(item.queueId, safeMessage(error), 'interrupted');
-        await cleanupRef(item, services.repository);
+        if (!item.stopRequestedAt) await cleanupRef(item, services.repository);
       }
     }
-    const firstDrain = drain();
-    await Promise.all([firstDrain, ...archives]);
-    await drain();
+    for (const operation of archives) track(operation);
   }
 
   const drain = (): Promise<void> => {
-    if (drainPromise) return drainPromise;
-    drainPromise = drainInner().finally(() => {
-      drainPromise = null;
-    });
-    return drainPromise;
+    if (!idle) {
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<void>((yes, no) => {
+        resolve = yes;
+        reject = no;
+      });
+      idle = { promise, resolve, reject };
+    }
+    const result = idle.promise;
+    pump();
+    return result;
   };
   return {
+    retryArchive,
+    async stopRequest(projectId, queueId) {
+      const queue = queueFor(projectId);
+      const before = queue.get(queueId);
+      if (!before) throw new Error('项目队列请求不存在');
+      const active = preparingRuns.get(queueId);
+      // A completed Run may still have a running queue row until the await continuation.
+      if (active && !active.runs.canStop(active.runId)) return before;
+      const result = queue.requestStop(queueId);
+      if (result.stopRequestedAt && active)
+        active.runs.requestStop(active.runId, result.stopRequestedAt);
+      pump();
+      return result;
+    },
+    get maxConcurrentProjects() {
+      return maxConcurrentProjects;
+    },
+    setMaxConcurrentProjects(limit) {
+      configureProjectQueueConcurrency(options.database, limit);
+      coordinator.setLimit(limit);
+      maxConcurrentProjects = limit;
+      pump();
+    },
     enqueue(projectId, input) {
       return queueFor(projectId).enqueue(input);
     },
     drain,
     recover() {
       if (recoveryPromise) return recoveryPromise;
-      recoveryPromise = recoverInner().finally(() => {
-        recoveryPromise = null;
+      if (work.size > 0) return Promise.reject(new Error('活动任务存在，不能执行启动恢复'));
+      recovering = true;
+      recoveryPromise = recoverInner().then(() => {
+        recovering = false;
+        if (idle) pump();
       });
       return recoveryPromise;
+    },
+    async stop() {
+      stopping = true;
+      await recoveryPromise;
+      await drain();
+      await retryPromise;
+      await Promise.allSettled([...archiveRetries.values()]);
     },
     retryArchives(at = new Date()) {
       if (retryPromise) return retryPromise;
       retryPromise = retryArchivesInner(at).finally(() => {
         retryPromise = null;
+        pump();
       });
       return retryPromise;
     },
-    async currentRun() {
-      const current = activeRun;
-      if (!current) return null;
-      const run = await current.runs.current();
-      return run ? { projectId: current.projectId, run } : null;
+    reconcileResources() {
+      if (resourceRecoveryPromise) return resourceRecoveryPromise;
+      resourceRecoveryPromise = reconcileExecutionResourceLedger(
+        options.database,
+        options.secrets,
+      ).finally(() => {
+        resourceRecoveryPromise = null;
+        pump();
+      });
+      return resourceRecoveryPromise;
+    },
+    async currentRuns(selectedProjectId) {
+      const current = await Promise.all(
+        [...activeRuns]
+          .filter(([projectId]) => !selectedProjectId || projectId === selectedProjectId)
+          .map(async ([projectId, entry]) => {
+            const run = await entry.runs.current();
+            return run ? { projectId, run } : null;
+          }),
+      );
+      return current.filter(
+        (item): item is { projectId: string; run: RunSummary } => item !== null,
+      );
     },
     async getActiveRun(projectId, runId) {
-      const current = activeRun;
-      if (!current || current.projectId !== projectId || current.runId !== runId) return null;
+      const current = activeRuns.get(projectId);
+      if (!current || current.runId !== runId) return null;
       return current.runs.get(runId);
     },
   };
@@ -350,7 +548,9 @@ async function resolveTarget(
   item: TestRequestRecord,
   queue: TestRequestQueue,
   repository: RepositoryService,
+  checkStopped: () => void = () => undefined,
 ): Promise<string> {
+  checkStopped();
   if (item.resolvedTargetCommit) {
     if (!(await repository.isPublishedTarget(item.resolvedTargetCommit))) {
       throw new Error('已固定的 target 不在所属项目场景测试分支历史中');
@@ -372,6 +572,7 @@ async function resolveTarget(
       prepared = result.preparedCommit;
       queue.markPrepared(item.queueId, prepared, result.mode);
     }
+    checkStopped();
     const refreshed = queue.get(item.queueId);
     const published = await repository.publishPreparedMerge(
       item.queueId,
@@ -382,6 +583,7 @@ async function resolveTarget(
   }
   const git = await repository.getRepository();
   await git.fetch();
+  checkStopped();
   const head = await git.remoteBranchHead(repository.getScenarioBranch());
   if (!head) throw new Error('所属项目场景测试分支尚未创建');
   return queue.markResolved(item.queueId, head).resolvedTargetCommit!;
