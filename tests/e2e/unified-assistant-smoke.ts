@@ -529,22 +529,19 @@ if (preview) {
     await page.getByRole('group', { name: '希望怎样保留历史？' }).waitFor();
     assert.equal(modelStarts, 1);
     await page.getByLabel('本地数据保留天数', { exact: true }).fill('7');
-    await page.getByRole('button', { name: '预览设置变更', exact: true }).click();
-    await page.getByRole('button', { name: '保存设置', exact: true }).waitFor();
     assert.equal(saves, 0);
     assert.equal(deployment.local.retentionDays, 1);
     await page.getByRole('button', { name: '保存设置', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '保存设置', exact: true }).click();
     await page.getByRole('alert').filter({ hasText: '合成保存失败' }).first().waitFor();
     assert.equal(await page.getByLabel('本地数据保留天数', { exact: true }).inputValue(), '7');
     assert.equal(saves, 0);
     await page.screenshot({ path: resolve(evidence, 'synthetic-save-failure-1440.png') });
     await page.getByRole('button', { name: '保存设置', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '保存设置', exact: true }).click();
+    await page.getByText('已保存设置', { exact: true }).first().waitFor();
     await page
       .getByText(/操作记录：/)
       .first()
-      .waitFor();
+      .waitFor({ state: 'attached' });
     assert.equal(saves, 1);
     assert.equal(modelStarts, 1);
     await page.getByRole('button', { name: '关闭助手', exact: true }).click();

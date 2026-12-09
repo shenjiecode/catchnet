@@ -1295,7 +1295,7 @@ try {
   );
   await page.getByRole('button', { name: '分析项目', exact: true }).click();
   assert.equal((await quickRequest).postDataJSON().requirements, '请分析项目并提出测试准备建议。');
-  await page.locator('.preparation-chat-activity').waitFor();
+  await page.getByRole('dialog', { name: '正在分析项目', exact: true }).waitFor();
   assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 1);
   assert.equal(await page.getByRole('group', { name: '项目分析引导', exact: true }).count(), 0);
   assert.equal(
@@ -1304,7 +1304,9 @@ try {
     0,
   );
   await page.getByRole('button', { name: '停止分析', exact: true }).click();
-  await page.locator('.preparation-chat-activity').waitFor({ state: 'hidden' });
+  await page
+    .getByRole('dialog', { name: '正在分析项目', exact: true })
+    .waitFor({ state: 'hidden' });
   generationTask = {
     ...generationTask,
     status: 'failed',
@@ -1326,14 +1328,16 @@ try {
   );
   await failureMessage.getByRole('button', { name: '重试分析', exact: true }).click();
   assert.equal((await contextRetryRequest).postDataJSON().replyToTaskId, 'fixture-generation');
-  await page.locator('.preparation-chat-activity').waitFor();
+  await page.getByRole('dialog', { name: '正在分析项目', exact: true }).waitFor();
   await page
     .getByRole('article', { name: '操作记录', exact: true })
     .getByText('读取项目准备状态失败，尚未调用 AI；请重试，若持续失败请联系管理员', { exact: true })
     .waitFor();
   assert.equal(writes.filter((write) => write.endsWith('/environment-generation')).length, 2);
   await page.getByRole('button', { name: '停止分析', exact: true }).click();
-  await page.locator('.preparation-chat-activity').waitFor({ state: 'hidden' });
+  await page
+    .getByRole('dialog', { name: '正在分析项目', exact: true })
+    .waitFor({ state: 'hidden' });
   // A managed-mode answer is a message, not an environment draft or a readiness proof.
   generationTask = {
     ...generationTask,
@@ -1647,7 +1651,7 @@ try {
   assert.equal(partialBody.requirements, '另外能否用 Mock 模拟微信？其余问题稍后回答。');
   assert.equal(partialBody.attachments[0].name, 'reply.md');
   await page.getByRole('button', { name: '仅保存方案', exact: true }).waitFor();
-  await page.getByText(/选择主测试身份\s+访客/).waitFor();
+  await page.getByText(/选择主测试身份\s+•\s+访客/).waitFor();
   assert.equal(await composer.inputValue(), '');
   assert.equal(await page.locator('.preparation-pending-attachments li').count(), 0);
   assert.equal(writes.filter((write) => write.endsWith('/reply')).length, repliesBefore + 2);
@@ -2218,7 +2222,7 @@ try {
   await page.getByText('数据清理告警：合成清理告警。该告警不改写正式测试结论。').waitFor();
   const telemetry = page.getByRole('region', { name: '运行时间与模型用量' });
   await telemetry.getByText(/耗时 1 分 30 秒/).waitFor();
-  await telemetry.getByText(/已结束 Session 的部分用量/).waitFor();
+  await telemetry.getByText(/已结束会话的部分用量/).waitFor();
   await telemetry.getByText(/reviewer-audit.*输入 未知/).waitFor();
   await telemetry.getByText(/SDK 估价.*未知/).waitFor();
   await page.getByRole('button', { name: '重试归档', exact: true }).click();
